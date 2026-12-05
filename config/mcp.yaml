@@ -1,0 +1,92 @@
+servers:
+  - id: "violet_builtin"
+    name: "Violet Built-in MCP Server"
+    transport: "in_memory"
+    enabled: true
+    read_only: true
+    requires_approval: false
+    allowed_agents: null
+    description: "In-process read-only MCP server exposing platform diagnostics and workspace metadata."
+
+  - id: "github"
+    name: "GitHub MCP"
+    transport: "stdio"
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    enabled: true
+    read_only: true
+    requires_approval: false
+    allowed_agents:
+      - "chief_architect"
+      - "git_manager"
+      - "security_reviewer"
+      - "code_reviewer"
+      - "qa_engineer"
+    required_env:
+      - "GITHUB_TOKEN"
+    description: "Read-only GitHub MCP integration (write actions blocked in Phase 4)."
+
+  - id: "filesystem"
+    name: "Filesystem MCP"
+    transport: "stdio"
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
+    enabled: true
+    read_only: true
+    requires_approval: false
+    allowed_agents: null
+    description: "Workspace-scoped Filesystem MCP integration."
+
+  - id: "git"
+    name: "Git MCP"
+    transport: "stdio"
+    command: "uvx"
+    args: ["mcp-server-git", "--repository", "."]
+    enabled: true
+    read_only: true
+    requires_approval: false
+    allowed_agents:
+      - "chief_architect"
+      - "git_manager"
+      - "code_reviewer"
+      - "security_reviewer"
+    description: "Local Git repository MCP integration."
+
+  - id: "playwright"
+    name: "Playwright MCP"
+    transport: "stdio"
+    command: "npx"
+    args: ["-y", "@playwright/mcp@latest"]
+    enabled: true
+    read_only: false
+    requires_approval: false
+    allowed_agents:
+      - "qa_engineer"
+      - "frontend_engineer"
+      - "ui_ux_designer"
+    description: "Browser automation MCP server for UI verification."
+
+  - id: "context7"
+    name: "Context7 MCP"
+    transport: "http"
+    url: "https://mcp.context7.com/mcp"
+    enabled: false
+    read_only: true
+    requires_approval: false
+    allowed_agents: null
+    description: "Documentation lookup MCP server (disabled until enabled by user)."
+
+  - id: "postgresql"
+    name: "PostgreSQL MCP"
+    transport: "stdio"
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-postgres"]
+    enabled: false
+    read_only: true
+    requires_approval: true
+    allowed_agents:
+      - "database_engineer"
+      - "backend_engineer"
+    required_env:
+      - "DATABASE_URL"
+    description: "PostgreSQL MCP server (scheduled for persistence integration)."

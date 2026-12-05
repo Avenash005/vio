@@ -1,0 +1,655 @@
+"""Agent execution runtime connecting registered roles to ModelGateway, Context, Messaging, and Tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.agents.registry import AgentRegistry
+from app.agents.schemas import AgentDefinition
+from app.models.gateway import ModelGateway
+from app.models.router import ModelRouter
+from app.models.schemas import (
+    ChatMessage,
+    RoutingRequest,
+    ToolCallRequest,
+    ToolDefinitionSpec,
+    UnifiedGenerateRequest,
+)
+from app.orchestrator.context import SharedContextStore
+from app.orchestrator.logs import ExecutionLogStore
+from app.orchestrator.messaging import MessageBus
+from app.orchestrator.schemas import TaskRecord
+from app.storage.store import MessageKind
+from app.tools.errors import ToolApprovalRequiredError, ToolError, ToolTimeoutError
+from app.tools.executor import ToolExecutor
+from app.tools.registry import ToolRegistry
+from app.tools.schemas import ToolExecuteRequest, ToolMetadata
+
+
+@dataclass(frozen=True)
+class AgentExecutionOutput:
+    """Result returned by AgentRuntime after executing a task."""
+
+    content: str
+    model_id: str | None = None
+    provider_id: str | None = None
+    fallback_used: bool = False
+    model_selection_note: str | None = None
+    qa_passed: bool | None = None
+    qa_report: dict[str, Any] | None = None
+    modified_files: tuple[str, ...] = field(default_factory=tuple)
+
+
+CustomAgentExecutor = Callable[
+    [AgentDefinition, TaskRecord], Awaitable[AgentExecutionOutput]
+]
+
+RuntimeEventPublisher = Callable[
+    [TaskRecord, MessageKind, str, str | None, str | None, dict[str, Any] | None],
+    Awaitable[None],
+]
+
+
+class AgentRuntime:
+    """Executes specialized agent tasks via ModelGateway, dynamic ModelRouter, and ToolExecutor."""
+
+    def __init__(
+        self,
+        agent_registry: AgentRegistry,
+        model_gateway: ModelGateway,
+        model_router: ModelRouter,
+        context_store: SharedContextStore,
+        message_bus: MessageBus,
+        log_store: ExecutionLogStore,
+        *,
+        tool_registry: ToolRegistry | None = None,
+        tool_executor: ToolExecutor | None = None,
+        custom_executor: CustomAgentExecutor | None = None,
+        event_publisher: RuntimeEventPublisher | None = None,
+    ) -> None:
+        self._agent_registry = agent_registry
+        self._model_gateway = model_gateway
+        self._model_router = model_router
+        self._context_store = context_store
+        self._message_bus = message_bus
+        self._log_store = log_store
+        self._tool_registry = tool_registry
+        self._tool_executor = tool_executor
+        self._custom_executor = custom_executor
+        self._event_publisher = event_publisher
+
+    def set_event_publisher(self, publisher: RuntimeEventPublisher | None) -> None:
+        self._event_publisher = publisher
+
+    async def _emit(
+        self,
+        task: TaskRecord,
+        kind: MessageKind,
+        content: str,
+        *,
+        model_id: str | None = None,
+        provider_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        if self._event_publisher is not None:
+            await self._event_publisher(task, kind, content, model_id, provider_id, metadata)
+
+    def get_available_tools(self, agent_id: str) -> list[ToolMetadata]:
+        """Return only the tools this specialized agent role is allowed to access."""
+        agent = self._agent_registry.get_agent(agent_id)
+        if agent is None or self._tool_registry is None:
+            return []
+        return self._tool_registry.list_tools_for_agent(agent)
+
+    async def _run_single_tool(
+        self,
+        agent: AgentDefinition,
+        task: TaskRecord,
+        tool_id: str,
+        arguments: dict[str, Any],
+        tool_results: list[dict[str, object]],
+        modified_files: list[str],
+        *,
+        model_id: str | None = None,
+        provider_id: str | None = None,
+    ) -> dict[str, Any]:
+        assert self._tool_executor is not None
+        res = await self._tool_executor.execute(
+            tool_id,
+            ToolExecuteRequest(
+                agent_id=agent.id,
+                arguments=arguments,
+                task_id=task.id,
+                project_id=task.project_id,
+                project_repo_root=task.project_repo_root,
+                approved_actions=list(task.approved_actions),
+                working_dir=task.worktree_path,
+            ),
+        )
+        entry = {"tool_id": res.tool_id, "output": res.output, "audit_id": res.audit_id}
+        tool_results.append(entry)
+        await self._log_store.record(
+            task_id=task.id,
+            agent_id=agent.id,
+            slot_id=task.slot_id,
+            event="tool_executed",
+            detail=f"Executed '{res.tool_id}' (audit={res.audit_id})",
+        )
+        await self._emit(
+            task,
+            "tool_execution",
+            f"Executed tool `{res.tool_id}` ({res.duration_ms} ms)",
+            model_id=model_id,
+            provider_id=provider_id,
+            metadata={"tool_id": res.tool_id, "audit_id": res.audit_id},
+        )
+        if res.tool_id in ("fs.write_file", "fs.delete_file") and "path" in res.output:
+            path_val = str(res.output["path"])
+            if path_val not in modified_files:
+                modified_files.append(path_val)
+            await self._emit(
+                task,
+                "files_modified",
+                f"Modified file `{path_val}`",
+                model_id=model_id,
+                provider_id=provider_id,
+                metadata={"files": [path_val]},
+            )
+        elif res.tool_id == "git.commit_changes":
+            committed = (res.output.get("data") or {}).get("files_committed") or []
+            if isinstance(committed, list) and committed:
+                for f in committed:
+                    if str(f) not in modified_files:
+                        modified_files.append(str(f))
+                await self._emit(
+                    task,
+                    "files_modified",
+                    f"Committed files: {', '.join(str(f) for f in committed)}",
+                    model_id=model_id,
+                    provider_id=provider_id,
+                    metadata={"files": [str(f) for f in committed]},
+                )
+        elif res.tool_id == "github.create_repository":
+            repo_data = res.output.get("data") or {}
+            pub_key = f"github_publication:{task.project_id or task.conversation_id or task.id}"
+            existing = await self._context_store.get(task.context_id, pub_key)
+            pub_val = dict(existing.value) if existing and isinstance(existing.value, dict) else {}
+            pub_val.update(
+                {
+                    "repository_created": bool(repo_data.get("created", True)),
+                    "full_name": repo_data.get("full_name"),
+                    "html_url": repo_data.get("html_url"),
+                    "clone_url": repo_data.get("clone_url"),
+                    "default_branch": repo_data.get("default_branch", "main"),
+                }
+            )
+            await self._context_store.set(task.context_id, pub_key, pub_val, author_agent_id=agent.id)
+        elif res.tool_id == "git.push_branch":
+            push_data = res.output.get("data") or {}
+            pub_key = f"github_publication:{task.project_id or task.conversation_id or task.id}"
+            existing = await self._context_store.get(task.context_id, pub_key)
+            pub_val = dict(existing.value) if existing and isinstance(existing.value, dict) else {}
+            pub_val.update(
+                {
+                    "pushed": bool(push_data.get("pushed", False)),
+                    "branch_name": push_data.get("branch_name"),
+                    "remote": push_data.get("remote"),
+                    "remote_url": push_data.get("remote_url"),
+                }
+            )
+            await self._context_store.set(task.context_id, pub_key, pub_val, author_agent_id=agent.id)
+        return res.output
+
+    @staticmethod
+    def _build_tool_specs(
+        available_tools: list[ToolMetadata],
+    ) -> tuple[list[ToolDefinitionSpec], dict[str, str]]:
+        specs: list[ToolDefinitionSpec] = []
+        alias_to_id: dict[str, str] = {}
+        for meta in available_tools:
+            safe_name = meta.id.replace(".", "__")
+            alias_to_id[safe_name] = meta.id
+            alias_to_id[meta.id] = meta.id
+            specs.append(
+                ToolDefinitionSpec(
+                    name=safe_name,
+                    description=f"[{meta.id}] {meta.description}",
+                    parameters=dict(meta.input_schema),
+                )
+            )
+        return specs, alias_to_id
+
+    @staticmethod
+    def _evaluate_qa_outcome(
+        agent: AgentDefinition,
+        task: TaskRecord,
+        tool_results: list[dict[str, object]],
+        final_content: str,
+    ) -> tuple[bool | None, dict[str, Any] | None]:
+        qa_reports = [
+            r["output"].get("data", r["output"])
+            for r in tool_results
+            if r.get("tool_id") == "qa.report_result" and isinstance(r.get("output"), dict)
+        ]
+        term_runs = [
+            r["output"]
+            for r in tool_results
+            if r.get("tool_id") == "terminal.run" and isinstance(r.get("output"), dict)
+        ]
+        if agent.id != "qa_engineer" and not qa_reports and not term_runs:
+            return None, None
+
+        failed_cmds: list[str] = []
+        commands_run: list[str] = []
+        for tr in term_runs:
+            cmd = str(tr.get("command", ""))
+            code = int(tr.get("exit_code", 0))
+            commands_run.append(cmd)
+            if code != 0:
+                err_excerpt = str(tr.get("stderr") or tr.get("stdout") or "").strip()[:300]
+                failed_cmds.append(f"`{cmd}` exited {code}: {err_excerpt}")
+
+        failed_checks = list(failed_cmds)
+        reported_passed: bool | None = None
+        responsible_agent_id: str | None = None
+        summary = final_content
+        if qa_reports:
+            last_report = qa_reports[-1]
+            if isinstance(last_report, dict):
+                if isinstance(last_report.get("passed"), bool):
+                    reported_passed = last_report["passed"]
+                if isinstance(last_report.get("summary"), str) and last_report["summary"]:
+                    summary = last_report["summary"]
+                if isinstance(last_report.get("responsible_agent_id"), str):
+                    responsible_agent_id = last_report["responsible_agent_id"]
+                for chk in last_report.get("failed_checks") or []:
+                    if str(chk) not in failed_checks:
+                        failed_checks.append(str(chk))
+
+        passed = (len(failed_cmds) == 0) and (
+            reported_passed if reported_passed is not None else True
+        )
+        return passed, {
+            "task_id": task.id,
+            "passed": passed,
+            "commands_run": commands_run,
+            "failed_checks": failed_checks,
+            "responsible_agent_id": responsible_agent_id,
+            "summary": summary[:1000],
+        }
+
+    async def execute(self, task: TaskRecord) -> AgentExecutionOutput:
+        """Run a task for its assigned agent using tools, context, messages, and ModelGateway."""
+        agent = self._agent_registry.get_agent(task.assigned_agent_id)
+        if agent is None:
+            raise ValueError(f"Unknown assigned agent '{task.assigned_agent_id}'")
+
+        await self._log_store.record(
+            task_id=task.id,
+            agent_id=agent.id,
+            slot_id=task.slot_id,
+            event="agent_execution_started",
+            detail=f"Starting '{task.title}' as {agent.name}",
+        )
+
+        if self._custom_executor is not None:
+            output = await self._custom_executor(agent, task)
+            await self._persist_outputs(agent, task, output)
+            return output
+
+        state_key = f"runtime_state:{task.id}"
+        saved_entry = await self._context_store.get(task.context_id, state_key)
+        saved_state: dict[str, Any] = (
+            dict(saved_entry.value)
+            if saved_entry is not None and isinstance(saved_entry.value, dict)
+            else {}
+        )
+
+        tool_results: list[dict[str, object]] = list(saved_state.get("tool_results") or [])
+        modified_files: list[str] = list(saved_state.get("modified_files") or [])
+        static_completed = int(saved_state.get("static_completed", 0))
+
+        # 1. Execute any pre-attached static TaskToolCalls (resumable across approval pause)
+        if task.tool_calls and static_completed < len(task.tool_calls):
+            if self._tool_executor is None:
+                raise RuntimeError("ToolExecutor is not configured on AgentRuntime")
+            for idx in range(static_completed, len(task.tool_calls)):
+                call = task.tool_calls[idx]
+                try:
+                    await self._run_single_tool(
+                        agent,
+                        task,
+                        call.tool_id,
+                        call.arguments,
+                        tool_results,
+                        modified_files,
+                    )
+                except ToolApprovalRequiredError:
+                    await self._context_store.set(
+                        task.context_id,
+                        state_key,
+                        {
+                            "static_completed": idx,
+                            "tool_results": tool_results,
+                            "modified_files": modified_files,
+                            "iteration": saved_state.get("iteration", 0),
+                            "messages": saved_state.get("messages", []),
+                            "pending_tool_calls": saved_state.get("pending_tool_calls", []),
+                        },
+                        author_agent_id=agent.id,
+                    )
+                    raise
+                static_completed = idx + 1
+
+            await self._context_store.set(
+                task.context_id,
+                f"tool_results:{task.id}",
+                tool_results,
+                author_agent_id=agent.id,
+            )
+
+        # 2. Route model (honoring explicit pinning vs configurable fallback)
+        allow_fallback = (
+            task.allow_model_fallback
+            if task.allow_model_fallback is not None
+            else agent.allow_model_fallback
+        )
+        routing_req = RoutingRequest(
+            task_complexity=task.complexity,
+            required_capabilities=list(task.required_capabilities),
+            preferred_model_id=task.preferred_model_id or agent.model_profile_id,
+            allow_fallback=allow_fallback,
+            prefer_local=task.prefer_local,
+            allow_cloud=task.allow_cloud,
+        )
+        decision = await self._model_router.route(routing_req)
+        selected_model_id = decision.selected_model.id
+        selected_provider_id = decision.selected_provider_id
+        selection_note: str | None = None
+
+        if decision.fallback_used and decision.preferred_model_id:
+            selection_note = (
+                f"Preferred model '{decision.preferred_model_id}' is unavailable "
+                f"({decision.preferred_model_reason or 'constraint mismatch'}); "
+                f"routed to '{selected_model_id}' ({selected_provider_id})."
+            )
+            await self._log_store.record(
+                task_id=task.id,
+                agent_id=agent.id,
+                slot_id=task.slot_id,
+                level="WARNING",
+                event="model_fallback_selected",
+                detail=selection_note,
+            )
+            await self._emit(
+                task,
+                "blocker",
+                selection_note,
+                model_id=selected_model_id,
+                provider_id=selected_provider_id,
+                metadata={
+                    "preferred_model_id": decision.preferred_model_id,
+                    "selected_model_id": selected_model_id,
+                },
+            )
+
+        await self._log_store.record(
+            task_id=task.id,
+            agent_id=agent.id,
+            slot_id=task.slot_id,
+            event="model_routed",
+            detail=f"Assigned model '{selected_model_id}' via provider '{selected_provider_id}'",
+        )
+        await self._emit(
+            task,
+            "progress",
+            f"Routed task `{task.title}` to {decision.selected_model.display_name} (`{selected_provider_id}`).",
+            model_id=selected_model_id,
+            provider_id=selected_provider_id,
+        )
+
+        # 3. Build conversation & permitted tools for autonomous iterative execution
+        available_tools = self.get_available_tools(agent.id)
+        tool_specs, alias_to_id = self._build_tool_specs(available_tools)
+
+        raw_saved_msgs = saved_state.get("messages") or []
+        if raw_saved_msgs:
+            messages = [ChatMessage.model_validate(m) for m in raw_saved_msgs]
+        else:
+            snapshot = await self._context_store.snapshot(task.context_id)
+            inbox = await self._message_bus.list_messages(
+                to_agent_id=agent.id,
+                unread_only=True,
+                mark_read=True,
+            )
+            user_prompt_parts = [
+                f"Task: {task.title}",
+                f"Description: {task.description}",
+            ]
+            if available_tools:
+                tool_names = ", ".join(t.id for t in available_tools)
+                user_prompt_parts.append(f"Permitted Tools: {tool_names}")
+            if tool_results:
+                user_prompt_parts.append(
+                    "Initial Tool Results:\n" + json.dumps(tool_results, indent=2)
+                )
+            if task.worktree_path:
+                user_prompt_parts.append(f"Isolated Workspace: {task.worktree_path}")
+            if task.target_paths:
+                user_prompt_parts.append(f"Target Paths: {', '.join(task.target_paths)}")
+            if snapshot.entries:
+                ctx_lines = [
+                    f"- {k}: {v.value}"
+                    for k, v in snapshot.entries.items()
+                    if not k.startswith("runtime_state:")
+                ]
+                if ctx_lines:
+                    user_prompt_parts.append("Shared Context:\n" + "\n".join(ctx_lines))
+            if inbox:
+                msg_lines = [
+                    f"- [{m.from_agent_id} -> {m.to_agent_id}] {m.content}" for m in inbox
+                ]
+                user_prompt_parts.append("Incoming Agent Messages:\n" + "\n".join(msg_lines))
+            messages = [
+                ChatMessage(role="system", content=agent.system_prompt),
+                ChatMessage(role="user", content="\n\n".join(user_prompt_parts)),
+            ]
+
+        pending_calls = [
+            ToolCallRequest.model_validate(c)
+            for c in (saved_state.get("pending_tool_calls") or [])
+        ]
+        iteration = int(saved_state.get("iteration", 0))
+        max_iterations = max(1, int(task.max_tool_iterations))
+        final_content = ""
+        actual_model_id = selected_model_id
+        actual_provider_id = selected_provider_id
+        runtime_fallback_used = decision.fallback_used
+
+        async def _execute_call_batch(calls: list[ToolCallRequest]) -> None:
+            if self._tool_executor is None:
+                raise RuntimeError("ToolExecutor is not configured on AgentRuntime")
+            for idx, call in enumerate(calls):
+                resolved_id = alias_to_id.get(call.name, call.name)
+                try:
+                    tool_out = await self._run_single_tool(
+                        agent,
+                        task,
+                        resolved_id,
+                        dict(call.arguments),
+                        tool_results,
+                        modified_files,
+                        model_id=actual_model_id,
+                        provider_id=actual_provider_id,
+                    )
+                    serialized_out = json.dumps({"ok": True, "output": tool_out})
+                except ToolApprovalRequiredError:
+                    await self._context_store.set(
+                        task.context_id,
+                        state_key,
+                        {
+                            "static_completed": static_completed,
+                            "tool_results": tool_results,
+                            "modified_files": modified_files,
+                            "iteration": iteration,
+                            "messages": [m.model_dump() for m in messages],
+                            "pending_tool_calls": [c.model_dump() for c in calls[idx:]],
+                        },
+                        author_agent_id=agent.id,
+                    )
+                    raise
+                except ToolTimeoutError:
+                    raise
+                except ToolError as exc:
+                    await self._log_store.record(
+                        task_id=task.id,
+                        agent_id=agent.id,
+                        slot_id=task.slot_id,
+                        level="WARNING",
+                        event="tool_call_error",
+                        detail=f"Tool '{resolved_id}' failed: {exc}",
+                    )
+                    serialized_out = json.dumps({"ok": False, "error": str(exc)})
+
+                messages.append(
+                    ChatMessage(
+                        role="tool",
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        content=serialized_out,
+                    )
+                )
+            await self._context_store.set(
+                task.context_id,
+                f"tool_results:{task.id}",
+                tool_results,
+                author_agent_id=agent.id,
+            )
+
+        if pending_calls:
+            await _execute_call_batch(pending_calls)
+            iteration += 1
+
+        while True:
+            await asyncio.sleep(0)
+            response = await self._model_gateway.generate(
+                UnifiedGenerateRequest(
+                    model_id=selected_model_id,
+                    messages=messages,
+                    tools=tool_specs if self._tool_executor is not None else [],
+                    routing=routing_req if allow_fallback else None,
+                    allow_fallback=allow_fallback,
+                    timeout_seconds=task.timeout_seconds,
+                )
+            )
+            actual_model_id = response.model_profile_id or response.model
+            actual_provider_id = response.provider_id
+            runtime_fallback_used = runtime_fallback_used or response.fallback_used
+
+            if not response.tool_calls:
+                final_content = response.content
+                break
+
+            if iteration >= max_iterations:
+                raise RuntimeError(
+                    f"Agent '{agent.id}' exceeded maximum tool-calling iterations ({max_iterations})"
+                )
+
+            messages.append(
+                ChatMessage(
+                    role="assistant",
+                    content=response.content,
+                    tool_calls=list(response.tool_calls),
+                )
+            )
+            await _execute_call_batch(list(response.tool_calls))
+            iteration += 1
+            await self._context_store.set(
+                task.context_id,
+                state_key,
+                {
+                    "static_completed": static_completed,
+                    "tool_results": tool_results,
+                    "modified_files": modified_files,
+                    "iteration": iteration,
+                    "messages": [m.model_dump() for m in messages],
+                    "pending_tool_calls": [],
+                },
+                author_agent_id=agent.id,
+            )
+
+        qa_passed, qa_report = self._evaluate_qa_outcome(
+            agent, task, tool_results, final_content
+        )
+        if qa_report is not None:
+            await self._context_store.set(
+                task.context_id,
+                f"qa_report:{task.id}",
+                qa_report,
+                author_agent_id=agent.id,
+            )
+            if task.conversation_id:
+                await self._context_store.set(
+                    task.context_id,
+                    f"latest_qa:{task.conversation_id}",
+                    qa_report,
+                    author_agent_id=agent.id,
+                )
+            await self._emit(
+                task,
+                "test_result",
+                (
+                    f"QA passed ({len(qa_report['commands_run'])} command(s)): {qa_report['summary']}"
+                    if qa_passed
+                    else f"QA failed: {'; '.join(qa_report['failed_checks']) or qa_report['summary']}"
+                ),
+                model_id=actual_model_id,
+                provider_id=actual_provider_id,
+                metadata=qa_report,
+            )
+
+        output = AgentExecutionOutput(
+            content=final_content,
+            model_id=actual_model_id,
+            provider_id=actual_provider_id,
+            fallback_used=runtime_fallback_used,
+            model_selection_note=selection_note,
+            qa_passed=qa_passed,
+            qa_report=qa_report,
+            modified_files=tuple(modified_files),
+        )
+        await self._persist_outputs(agent, task, output)
+        return output
+
+    async def _persist_outputs(
+        self,
+        agent: AgentDefinition,
+        task: TaskRecord,
+        output: AgentExecutionOutput,
+    ) -> None:
+        await self._context_store.set(
+            task.context_id,
+            f"task_result:{task.id}",
+            output.content,
+            author_agent_id=agent.id,
+        )
+        await self._context_store.append_artifact(
+            task.context_id,
+            agent_id=agent.id,
+            task_id=task.id,
+            summary=output.content[:500],
+            model_id=output.model_id,
+        )
+        await self._context_store.set_agent_memory(agent.id, "last_task_id", task.id)
+        await self._context_store.set_agent_memory(agent.id, "last_summary", output.content[:500])
+        await self._log_store.record(
+            task_id=task.id,
+            agent_id=agent.id,
+            slot_id=task.slot_id,
+            event="agent_execution_finished",
+            detail=f"Completed '{task.title}' using model '{output.model_id}'",
+        )

@@ -1,0 +1,40 @@
+platform:
+  name: "Violet Orchestrator"
+  organization: "Violet Star"
+  version: "0.6.0"
+  phase: 6
+  environment: "development"
+
+orchestrator:
+  max_concurrent_slots: 5
+  default_timeout_seconds: 120
+  max_retries: 2
+  max_tool_iterations: 12
+  max_remediation_attempts: 2
+  workspace_isolation_mode: "git_worktree"
+
+hardware:
+  target_vram_mb: 8188
+  max_simultaneous_local_large_models: 1
+  prefer_cloud_for_heavy_reasoning: true
+
+ollama:
+  base_url: "http://127.0.0.1:11434"
+  timeout_seconds: 5.0
+  require_approval_for_pull: true
+
+security:
+  github_write_enabled: false
+  require_approval_for:
+    - "delete_files"
+    - "change_system_settings"
+    - "install_system_dependencies"
+    - "push_protected_branch"
+    - "merge_pull_request"
+    - "publish_release"
+    - "access_external_repository"
+    - "pull_ollama_model"
+    - "git_commit"
+    - "github_create_repo"
+    - "github_push"
+    - "github_create_pr"

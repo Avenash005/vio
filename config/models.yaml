@@ -1,0 +1,140 @@
+providers:
+  - id: "ollama"
+    name: "Ollama (Local)"
+    kind: "local"
+    base_url: "http://127.0.0.1:11434"
+    requires_api_key: false
+    api_key_env: null
+    enabled: true
+    supports_discovery: true
+    supports_streaming: true
+
+  - id: "openai"
+    name: "OpenAI"
+    kind: "cloud"
+    base_url: "https://api.openai.com/v1"
+    requires_api_key: true
+    api_key_env: "OPENAI_API_KEY"
+    enabled: true
+    supports_discovery: true
+    supports_streaming: true
+
+  - id: "anthropic"
+    name: "Anthropic"
+    kind: "cloud"
+    base_url: "https://api.anthropic.com"
+    requires_api_key: true
+    api_key_env: "ANTHROPIC_API_KEY"
+    enabled: true
+    supports_discovery: false
+    supports_streaming: true
+
+  - id: "gemini"
+    name: "Google Gemini"
+    kind: "cloud"
+    base_url: "https://generativelanguage.googleapis.com"
+    requires_api_key: true
+    api_key_env: "GEMINI_API_KEY"
+    enabled: true
+    supports_discovery: true
+    supports_streaming: true
+
+  - id: "openrouter"
+    name: "OpenRouter"
+    kind: "cloud"
+    base_url: "https://openrouter.ai/api/v1"
+    requires_api_key: true
+    api_key_env: "OPENROUTER_API_KEY"
+    enabled: true
+    supports_discovery: true
+    supports_streaming: true
+
+# Configurable model profiles. Availability of local models is verified dynamically
+# against Ollama; cloud model readiness depends on provider configuration and credentials.
+models:
+  - id: "local-coder-light"
+    provider_id: "ollama"
+    model_name: "qwen2.5-coder:7b"
+    display_name: "Qwen 2.5 Coder 7B (Local 8GB)"
+    tier: "coding"
+    capabilities:
+      - "coding"
+      - "tool_use"
+      - "streaming"
+    context_window: 32768
+    estimated_vram_mb: 5200
+    cost_tier: "free_local"
+    enabled: true
+
+  - id: "local-reasoning-light"
+    provider_id: "ollama"
+    model_name: "llama3.2:3b"
+    display_name: "Llama 3.2 3B (Local Lightweight)"
+    tier: "lightweight"
+    capabilities:
+      - "reasoning"
+      - "summarization"
+      - "streaming"
+    context_window: 32768
+    estimated_vram_mb: 2500
+    cost_tier: "free_local"
+    enabled: true
+
+  - id: "cloud-openai-reasoning"
+    provider_id: "openai"
+    model_name: "gpt-4o"
+    display_name: "GPT-4o (OpenAI)"
+    tier: "reasoning"
+    capabilities:
+      - "reasoning"
+      - "coding"
+      - "tool_use"
+      - "streaming"
+    context_window: 128000
+    estimated_vram_mb: null
+    cost_tier: "paid_cloud"
+    enabled: true
+
+  - id: "cloud-anthropic-coding"
+    provider_id: "anthropic"
+    model_name: "claude-sonnet-4-5"
+    display_name: "Claude Sonnet 4.5 (Anthropic)"
+    tier: "reasoning"
+    capabilities:
+      - "reasoning"
+      - "coding"
+      - "tool_use"
+      - "streaming"
+    context_window: 200000
+    estimated_vram_mb: null
+    cost_tier: "paid_cloud"
+    enabled: true
+
+  - id: "cloud-gemini-reasoning"
+    provider_id: "gemini"
+    model_name: "gemini-3.8-flash"
+    display_name: "Gemini 3.8 Flash (Google)"
+    tier: "reasoning"
+    capabilities:
+      - "reasoning"
+      - "coding"
+      - "tool_use"
+      - "streaming"
+    context_window: 1000000
+    estimated_vram_mb: null
+    cost_tier: "paid_cloud"
+    enabled: true
+
+  - id: "cloud-openrouter-auto"
+    provider_id: "openrouter"
+    model_name: "openrouter/auto"
+    display_name: "OpenRouter Auto"
+    tier: "reasoning"
+    capabilities:
+      - "reasoning"
+      - "coding"
+      - "streaming"
+    context_window: 128000
+    estimated_vram_mb: null
+    cost_tier: "paid_cloud"
+    enabled: true

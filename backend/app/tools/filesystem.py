@@ -1,0 +1,271 @@
+"""Workspace-restricted filesystem tools with agent-scoped write enforcement."""
+
+from __future__ import annotations
+
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from app.tools.base import BaseTool
+from app.tools.errors import ToolExecutionError, ToolPermissionDeniedError, ToolValidationError
+from app.tools.schemas import ToolExecutionContext
+
+_PROTECTED_PATH_PARTS = frozenset({".git", ".env"})
+_PROTECTED_SUFFIXES = (".pem", ".key")
+
+
+def resolve_workspace_path(root: Path, raw_path: str) -> tuple[Path, str]:
+    """Resolve raw_path strictly within root, blocking traversal and sensitive files."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        raise ToolValidationError("Path cannot be empty")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ToolValidationError(f"Path must be relative to workspace root: '{raw_path}'")
+
+    posix = PurePosixPath(cleaned)
+    if ".." in posix.parts:
+        raise ToolValidationError(f"Path traversal ('..') is forbidden: '{raw_path}'")
+
+    for part in posix.parts:
+        if part in _PROTECTED_PATH_PARTS or part.startswith(".env."):
+            raise ToolPermissionDeniedError(
+                f"Access to protected path component '{part}' is forbidden"
+            )
+    if posix.name.lower().endswith(_PROTECTED_SUFFIXES):
+        raise ToolPermissionDeniedError(f"Access to key/certificate file '{posix.name}' is forbidden")
+
+    root_resolved = root.resolve()
+    target = (root_resolved / cleaned).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ToolValidationError(f"Resolved path escapes workspace root: '{raw_path}'")
+
+    rel_posix = target.relative_to(root_resolved).as_posix()
+    return target, rel_posix
+
+
+_FRONTEND_ROOT_FILES = frozenset(
+    {
+        "index.html",
+        "package.json",
+        "package-lock.json",
+        "tsconfig.json",
+        "tsconfig.app.json",
+        "tsconfig.node.json",
+        "vite.config.ts",
+        "vite.config.js",
+        "vitest.config.ts",
+        "vitest.config.js",
+        "postcss.config.js",
+        "postcss.config.cjs",
+        "tailwind.config.js",
+        "tailwind.config.ts",
+    }
+)
+_FRONTEND_WORKSPACE_EXTRA_FILES = frozenset({".gitignore", "README.md"})
+
+
+def enforce_agent_write_scope(
+    permissions: list[str],
+    rel_posix: str,
+    *,
+    in_project_workspace: bool = False,
+) -> None:
+    """Enforce role-scoped write boundaries (e.g. frontend vs backend vs tests vs docs)."""
+    perms = set(permissions)
+    if "workspace:write" in perms:
+        return
+    if "workspace:write_frontend" in perms:
+        if (
+            rel_posix == "frontend"
+            or rel_posix.startswith("frontend/")
+            or rel_posix == "src"
+            or rel_posix.startswith("src/")
+            or rel_posix == "public"
+            or rel_posix.startswith("public/")
+            or rel_posix in _FRONTEND_ROOT_FILES
+            or (in_project_workspace and rel_posix in _FRONTEND_WORKSPACE_EXTRA_FILES)
+        ):
+            return
+    if "workspace:write_backend" in perms and (
+        rel_posix == "backend" or rel_posix.startswith("backend/")
+    ):
+        return
+    if "workspace:write_tests" in perms and (
+        "tests/" in f"/{rel_posix}"
+        or rel_posix.startswith("test_")
+        or "/test_" in f"/{rel_posix}"
+        or ".test." in Path(rel_posix).name
+        or ".spec." in Path(rel_posix).name
+    ):
+        return
+    if "workspace:write_migrations" in perms and (
+        "migrations/" in f"/{rel_posix}"
+        or rel_posix.startswith("db/")
+        or rel_posix.endswith(".sql")
+    ):
+        return
+    if "docs:write_specs" in perms and (rel_posix == "docs" or rel_posix.startswith("docs/")):
+        return
+
+    raise ToolPermissionDeniedError(
+        f"Agent permissions {sorted(perms)} do not permit writing '{rel_posix}'"
+    )
+
+
+class ReadFileInput(BaseModel):
+    path: str = Field(min_length=1)
+    max_lines: int = Field(default=400, ge=1, le=2000)
+
+
+class ReadFileOutput(BaseModel):
+    path: str
+    content: str
+    line_count: int
+    truncated: bool
+
+
+class ReadFileTool(BaseTool):
+    id = "fs.read_file"
+    name = "Read Workspace File"
+    category = "filesystem"
+    description = "Read a UTF-8 text file strictly inside the allowed workspace root."
+    input_model = ReadFileInput
+    output_model = ReadFileOutput
+    required_permissions = ("repo:read",)
+    default_timeout_seconds = 10.0
+
+    async def run(
+        self, validated_input: BaseModel, context: ToolExecutionContext
+    ) -> ReadFileOutput:
+        assert isinstance(validated_input, ReadFileInput)
+        target, rel = resolve_workspace_path(Path(context.workspace_root), validated_input.path)
+        if not target.exists() or not target.is_file():
+            raise ToolExecutionError(f"File not found: '{rel}'")
+        text = target.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        truncated = len(lines) > validated_input.max_lines
+        clipped = "\n".join(lines[: validated_input.max_lines])
+        return ReadFileOutput(
+            path=rel,
+            content=clipped,
+            line_count=len(lines),
+            truncated=truncated,
+        )
+
+
+class ListDirInput(BaseModel):
+    path: str = Field(default=".")
+    max_entries: int = Field(default=200, ge=1, le=1000)
+
+
+class ListDirOutput(BaseModel):
+    path: str
+    entries: list[dict[str, Any]]
+    truncated: bool
+
+
+class ListDirTool(BaseTool):
+    id = "fs.list_dir"
+    name = "List Workspace Directory"
+    category = "filesystem"
+    description = "List files and subdirectories inside the allowed workspace root."
+    input_model = ListDirInput
+    output_model = ListDirOutput
+    required_permissions = ("repo:read",)
+    default_timeout_seconds = 10.0
+
+    async def run(
+        self, validated_input: BaseModel, context: ToolExecutionContext
+    ) -> ListDirOutput:
+        assert isinstance(validated_input, ListDirInput)
+        target, rel = resolve_workspace_path(Path(context.workspace_root), validated_input.path)
+        if not target.exists() or not target.is_dir():
+            raise ToolExecutionError(f"Directory not found: '{rel}'")
+
+        items = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        visible = [
+            p
+            for p in items
+            if p.name not in _PROTECTED_PATH_PARTS and not p.name.startswith(".env.")
+        ]
+        truncated = len(visible) > validated_input.max_entries
+        entries = [
+            {
+                "name": p.name,
+                "kind": "dir" if p.is_dir() else "file",
+                "size_bytes": p.stat().st_size if p.is_file() else None,
+            }
+            for p in visible[: validated_input.max_entries]
+        ]
+        return ListDirOutput(path=rel, entries=entries, truncated=truncated)
+
+
+class WriteFileInput(BaseModel):
+    path: str = Field(min_length=1)
+    content: str
+    create_parents: bool = True
+
+
+class WriteFileOutput(BaseModel):
+    path: str
+    bytes_written: int
+
+
+class WriteFileTool(BaseTool):
+    id = "fs.write_file"
+    name = "Write Workspace File"
+    category = "filesystem"
+    description = "Write a file inside the agent's permitted workspace scope."
+    input_model = WriteFileInput
+    output_model = WriteFileOutput
+    required_permissions = ("workspace:write",)
+    default_timeout_seconds = 10.0
+
+    async def run(
+        self, validated_input: BaseModel, context: ToolExecutionContext
+    ) -> WriteFileOutput:
+        assert isinstance(validated_input, WriteFileInput)
+        target, rel = resolve_workspace_path(Path(context.workspace_root), validated_input.path)
+        in_ws = Path(context.workspace_root).resolve() != Path(context.repo_root).resolve()
+        enforce_agent_write_scope(context.agent_permissions, rel, in_project_workspace=in_ws)
+        if validated_input.create_parents:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        encoded = validated_input.content.encode("utf-8")
+        target.write_bytes(encoded)
+        return WriteFileOutput(path=rel, bytes_written=len(encoded))
+
+
+class DeleteFileInput(BaseModel):
+    path: str = Field(min_length=1)
+
+
+class DeleteFileOutput(BaseModel):
+    path: str
+    deleted: bool
+
+
+class DeleteFileTool(BaseTool):
+    id = "fs.delete_file"
+    name = "Delete Workspace File"
+    category = "filesystem"
+    description = "Delete a file inside the workspace (destructive; requires explicit approval)."
+    input_model = DeleteFileInput
+    output_model = DeleteFileOutput
+    required_permissions = ("workspace:write",)
+    destructive = True
+    requires_approval = True
+    approval_action = "delete_files"
+    default_timeout_seconds = 10.0
+
+    async def run(
+        self, validated_input: BaseModel, context: ToolExecutionContext
+    ) -> DeleteFileOutput:
+        assert isinstance(validated_input, DeleteFileInput)
+        target, rel = resolve_workspace_path(Path(context.workspace_root), validated_input.path)
+        in_ws = Path(context.workspace_root).resolve() != Path(context.repo_root).resolve()
+        enforce_agent_write_scope(context.agent_permissions, rel, in_project_workspace=in_ws)
+        if not target.exists() or not target.is_file():
+            raise ToolExecutionError(f"File not found: '{rel}'")
+        target.unlink()
+        return DeleteFileOutput(path=rel, deleted=True)
