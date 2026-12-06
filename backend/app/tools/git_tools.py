@@ -163,7 +163,14 @@ class _GitHubReadBase(BaseTool):
 
     @staticmethod
     def _validate_owner_repo(owner: str, repo: str) -> None:
-        if not _OWNER_REPO_RE.match(owner) or not _OWNER_REPO_RE.match(repo):
+        if (
+            not _OWNER_REPO_RE.match(owner)
+            or not _OWNER_REPO_RE.match(repo)
+            or ".." in owner
+            or ".." in repo
+            or owner.startswith(".")
+            or repo.startswith(".")
+        ):
             raise ToolValidationError("Invalid GitHub owner or repository name")
 
     async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:

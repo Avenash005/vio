@@ -48,6 +48,22 @@ export function ModelsPage() {
           })
         : violetApi.getOllamaStatus(),
   });
+  const ollamaRunningQuery = useQuery({
+    queryKey: ["models", "ollama-running", demoMode],
+    queryFn: () =>
+      demoMode
+        ? Promise.resolve({ connected: true, models: [], total_vram_mb: 0, error: null })
+        : violetApi.getOllamaRunning(),
+    refetchInterval: demoMode ? false : 10000,
+  });
+  const loadModelMutation = useMutation({
+    mutationFn: (model: string) => violetApi.loadOllamaModel(model, "5m"),
+    onSuccess: () => void ollamaRunningQuery.refetch(),
+  });
+  const unloadModelMutation = useMutation({
+    mutationFn: (model: string) => violetApi.unloadOllamaModel(model),
+    onSuccess: () => void ollamaRunningQuery.refetch(),
+  });
   const usageQuery = useModelUsageQuery();
 
   const discoverMutation = useMutation({
@@ -200,20 +216,59 @@ export function ModelsPage() {
         >
           {ollamaQuery.data?.installed_models && ollamaQuery.data.installed_models.length > 0 ? (
             <div className="space-y-2">
-              {ollamaQuery.data.installed_models.map((m) => (
-                <div
-                  key={m.name}
-                  className="flex items-center justify-between rounded-lg border border-charcoal-700 bg-charcoal-950/60 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <p className="font-mono font-medium text-slate-100">{m.name}</p>
-                    <p className="text-[11px] text-slate-400">
-                      {m.parameter_size ?? "—"} • {m.quantization_level ?? "—"}
-                    </p>
+              {ollamaRunningQuery.data?.models && ollamaRunningQuery.data.models.length > 0 && (
+                <div className="rounded-lg border border-violetstar-500/30 bg-violetstar-600/10 p-2.5 text-xs">
+                  <p className="font-medium text-violetstar-200">
+                    Loaded in VRAM ({ollamaRunningQuery.data.total_vram_mb} MB)
+                  </p>
+                  <div className="mt-1 flex flex-wrap gap-2">
+                    {ollamaRunningQuery.data.models.map((rm) => (
+                      <span key={rm.name} className="font-mono text-[11px] text-slate-200">
+                        {rm.name} ({formatFileBytes(rm.size_vram_bytes)})
+                      </span>
+                    ))}
                   </div>
-                  <span className="font-mono text-slate-300">{formatFileBytes(m.size_bytes)}</span>
                 </div>
-              ))}
+              )}
+              {ollamaQuery.data.installed_models.map((m) => {
+                const isLoaded = (ollamaRunningQuery.data?.models ?? []).some((rm) => rm.name === m.name);
+                return (
+                  <div
+                    key={m.name}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-charcoal-700 bg-charcoal-950/60 px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <p className="font-mono font-medium text-slate-100">{m.name}</p>
+                      <p className="text-[11px] text-slate-400">
+                        {m.parameter_size ?? "—"} • {m.quantization_level ?? "—"} • {formatFileBytes(m.size_bytes)}
+                      </p>
+                    </div>
+                    {!demoMode && (
+                      <div className="flex items-center gap-1.5">
+                        {isLoaded ? (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={unloadModelMutation.isPending}
+                            onClick={() => unloadModelMutation.mutate(m.name)}
+                          >
+                            Unload
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={loadModelMutation.isPending}
+                            onClick={() => loadModelMutation.mutate(m.name)}
+                          >
+                            Warmup
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <EmptyState
@@ -398,23 +453,39 @@ export function ModelsPage() {
           subtitle="Average observed response latency (ms) per model"
         >
           {usageQuery.data && usageQuery.data.entries.length > 0 ? (
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={usageQuery.data.entries}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#26283b" />
-                  <XAxis dataKey="model" stroke="#94a3b8" fontSize={11} />
-                  <YAxis stroke="#94a3b8" fontSize={11} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#101118",
-                      borderColor: "#26283b",
-                      color: "#f1f5f9",
-                      fontSize: "12px",
-                    }}
-                  />
-                  <Bar dataKey="avg_latency_ms" fill="#a78bfa" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+            <div className="space-y-3">
+              <div className="h-56 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={usageQuery.data.entries}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#26283b" />
+                    <XAxis dataKey="model" stroke="#94a3b8" fontSize={11} />
+                    <YAxis stroke="#94a3b8" fontSize={11} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#101118",
+                        borderColor: "#26283b",
+                        color: "#f1f5f9",
+                        fontSize: "12px",
+                      }}
+                    />
+                    <Bar dataKey="avg_latency_ms" fill="#a78bfa" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="space-y-1.5 text-[11px]">
+                {usageQuery.data.entries.map((e) => (
+                  <div
+                    key={`${e.provider_id}:${e.model}`}
+                    className="flex flex-wrap items-center justify-between rounded border border-charcoal-800 bg-charcoal-950/50 px-2.5 py-1.5 font-mono text-slate-300"
+                  >
+                    <span>{e.provider_id}/{e.model}</span>
+                    <span>
+                      TTFT: {e.avg_ttft_ms ?? "—"}ms • TPS: {e.avg_tokens_per_second ?? "—"} • Fail:{" "}
+                      {((e.failure_rate ?? 0) * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           ) : (
             <EmptyState

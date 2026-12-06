@@ -19,6 +19,8 @@ class AgentDefinition(BaseModel):
     allow_model_fallback: bool = True
     permissions: list[str] = Field(default_factory=list)
     approval_required_for: list[str] = Field(default_factory=list)
+    input_contract: str = ""
+    output_contract: str = ""
     system_prompt: str = Field(min_length=1)
 
 

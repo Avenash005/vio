@@ -92,6 +92,18 @@ async def run_git(repo_dir: Path, *args: str, timeout: float = 15.0) -> str:
     return out.decode("utf-8", errors="replace")
 
 
+_SENSITIVE_COMMIT_NAMES = frozenset({".env", "id_rsa", "id_ed25519", ".netrc"})
+_SENSITIVE_COMMIT_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3")
+
+
+def _is_sensitive_git_path(rel_path: str) -> bool:
+    p = Path(rel_path.strip().replace("\\", "/"))
+    name = p.name.lower()
+    if name in _SENSITIVE_COMMIT_NAMES or name.startswith(".env."):
+        return True
+    return name.endswith(_SENSITIVE_COMMIT_SUFFIXES)
+
+
 class GitEngine:
     """Executes safe local Git branch, diff, commit, and push operations."""
 
@@ -225,14 +237,25 @@ class GitEngine:
         if files:
             for f in files:
                 cleaned = f.strip().replace("\\", "/")
-                if ".." in Path(cleaned).parts or cleaned.startswith("/"):
+                if (
+                    not cleaned
+                    or ".." in Path(cleaned).parts
+                    or cleaned.startswith("/")
+                    or (len(cleaned) >= 2 and cleaned[1] == ":")
+                ):
                     raise GitHubEngineError(f"Invalid file path for commit: '{f}'")
+                if _is_sensitive_git_path(cleaned):
+                    raise GitHubEngineError(f"Refusing to stage sensitive file '{f}'")
             await run_git(repo_dir, "add", "--", *files)
         else:
             await run_git(repo_dir, "add", "-A")
 
         staged_out = (await run_git(repo_dir, "diff", "--cached", "--name-only")).strip()
         staged_files = [line.strip() for line in staged_out.splitlines() if line.strip()]
+        sensitive_staged = [f for f in staged_files if _is_sensitive_git_path(f)]
+        if sensitive_staged:
+            await run_git(repo_dir, "reset", "HEAD", "--", *sensitive_staged)
+            staged_files = [f for f in staged_files if f not in set(sensitive_staged)]
         if not staged_files:
             raise GitHubEngineError("No staged changes to commit")
 

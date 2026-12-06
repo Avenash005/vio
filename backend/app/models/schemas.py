@@ -20,6 +20,7 @@ class ProviderConfig(BaseModel):
     enabled: bool = True
     supports_discovery: bool = False
     supports_streaming: bool = True
+    api_format: Literal["auto", "openai", "ollama", "anthropic", "gemini"] = "auto"
 
 
 class ProviderStatus(BaseModel):
@@ -50,6 +51,9 @@ class ModelProfile(BaseModel):
     estimated_vram_mb: int | None = Field(default=None, ge=0)
     cost_tier: str = "free_local"
     latency_tier: Literal["fast", "balanced", "slow"] = "balanced"
+    timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
+    keep_alive: str | None = None
+    recommended_num_ctx: int | None = Field(default=None, ge=512, le=131072)
     enabled: bool = True
 
 
@@ -66,6 +70,9 @@ class ModelStatus(BaseModel):
     estimated_vram_mb: int | None = None
     cost_tier: str
     latency_tier: Literal["fast", "balanced", "slow"] = "balanced"
+    timeout_seconds: float | None = None
+    keep_alive: str | None = None
+    recommended_num_ctx: int | None = None
     enabled: bool
     available: bool
     availability_reason: str
@@ -92,6 +99,32 @@ class OllamaConnectivityStatus(BaseModel):
     installed_models: list[OllamaInstalledModel] = Field(default_factory=list)
     installed_count: int = Field(default=0, ge=0)
     error: str | None = None
+
+
+class OllamaRunningModel(BaseModel):
+    """Currently loaded Ollama model reported by /api/ps."""
+
+    name: str
+    model: str | None = None
+    size_bytes: int | None = Field(default=None, ge=0)
+    size_vram_bytes: int | None = Field(default=None, ge=0)
+    expires_at: str | None = None
+
+
+class OllamaRunningStatus(BaseModel):
+    """Result of inspecting loaded models in Ollama (/api/ps)."""
+
+    connected: bool
+    models: list[OllamaRunningModel] = Field(default_factory=list)
+    total_vram_mb: int = Field(default=0, ge=0)
+    error: str | None = None
+
+
+class OllamaLoadRequest(BaseModel):
+    """Request to preload or unload a local Ollama model."""
+
+    model: str = Field(min_length=1)
+    keep_alive: str | int = "5m"
 
 
 class ProviderListResponse(BaseModel):
@@ -127,6 +160,8 @@ class ToolCallRequest(BaseModel):
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     arguments: dict[str, object] = Field(default_factory=dict)
+    thought_signature: str | None = None
+    source_provider: str | None = None
 
 
 class ChatMessage(BaseModel):
@@ -156,6 +191,8 @@ class InferenceRequest(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1, le=131072)
     timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
+    keep_alive: str | int | None = None
+    num_ctx: int | None = Field(default=None, ge=512, le=131072)
 
 
 class InferenceResponse(BaseModel):
@@ -169,6 +206,9 @@ class InferenceResponse(BaseModel):
     finish_reason: str | None = None
     usage: TokenUsage = Field(default_factory=TokenUsage)
     latency_ms: float = Field(ge=0.0)
+    ttft_ms: float | None = Field(default=None, ge=0.0)
+    tokens_per_second: float | None = Field(default=None, ge=0.0)
+    load_duration_ms: float | None = Field(default=None, ge=0.0)
     fallback_used: bool = False
 
 
@@ -181,6 +221,10 @@ class StreamChunk(BaseModel):
     done: bool = False
     finish_reason: str | None = None
     usage: TokenUsage | None = None
+    tool_calls: list[ToolCallRequest] = Field(default_factory=list)
+    ttft_ms: float | None = Field(default=None, ge=0.0)
+    tokens_per_second: float | None = Field(default=None, ge=0.0)
+    load_duration_ms: float | None = Field(default=None, ge=0.0)
 
 
 class ProviderHealthStatus(BaseModel):
@@ -304,10 +348,14 @@ class ModelUsageEntry(BaseModel):
     model: str
     requests: int = Field(ge=0)
     failures: int = Field(ge=0)
+    failure_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
     total_tokens: int = Field(ge=0)
     avg_latency_ms: float = Field(ge=0.0)
+    avg_ttft_ms: float | None = Field(default=None, ge=0.0)
+    avg_tokens_per_second: float | None = Field(default=None, ge=0.0)
+    avg_load_duration_ms: float | None = Field(default=None, ge=0.0)
 
 
 class ModelUsageResponse(BaseModel):

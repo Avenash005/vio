@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,8 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from app.storage.migrations import apply_migrations
+
+logger = logging.getLogger("violet.storage")
 
 
 def _utc_now() -> str:
@@ -90,6 +93,7 @@ class CommandSpaceStore:
         self._lock = asyncio.Lock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
         self._conn.execute("PRAGMA foreign_keys = ON;")
         self._conn.execute("PRAGMA journal_mode = WAL;")
         apply_migrations(self._conn)
@@ -237,38 +241,45 @@ class CommandSpaceStore:
         msg_id = f"cmsg-{uuid4().hex[:10]}"
         meta_json = json.dumps(metadata or {})
         async with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO chat_messages (
-                    id, conversation_id, project_id, sender_type, sender_id, sender_name,
-                    model_id, provider_id, message_kind, content, task_id, metadata_json, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    msg_id,
-                    conversation_id,
-                    project_id,
-                    sender_type,
-                    sender_id,
-                    sender_name,
-                    model_id,
-                    provider_id,
-                    message_kind,
-                    content,
-                    task_id,
-                    meta_json,
-                    now,
-                ),
-            )
-            self._conn.execute(
-                "UPDATE conversations SET updated_at_utc = ? WHERE id = ?",
-                (now, conversation_id),
-            )
-            self._conn.commit()
+            conv_row = self._conn.execute(
+                "SELECT project_id FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if conv_row is None:
+                raise KeyError(f"Unknown conversation '{conversation_id}'")
+            effective_project_id = str(conv_row["project_id"])
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        id, conversation_id, project_id, sender_type, sender_id, sender_name,
+                        model_id, provider_id, message_kind, content, task_id, metadata_json, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        msg_id,
+                        conversation_id,
+                        effective_project_id,
+                        sender_type,
+                        sender_id,
+                        sender_name,
+                        model_id,
+                        provider_id,
+                        message_kind,
+                        content,
+                        task_id,
+                        meta_json,
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE conversations SET updated_at_utc = ? WHERE id = ?",
+                    (now, conversation_id),
+                )
         return CommandMessageRecord(
             id=msg_id,
             conversation_id=conversation_id,
-            project_id=project_id,
+            project_id=effective_project_id,
             sender_type=sender_type,
             sender_id=sender_id,
             sender_name=sender_name,
@@ -281,12 +292,20 @@ class CommandSpaceStore:
             created_at_utc=now,
         )
 
-    async def list_messages(self, conversation_id: str) -> list[CommandMessageRecord]:
+    async def list_messages(
+        self, conversation_id: str, *, limit: int | None = None, offset: int = 0
+    ) -> list[CommandMessageRecord]:
         async with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM chat_messages WHERE conversation_id = ? ORDER BY created_at_utc ASC, rowid ASC",
-                (conversation_id,),
-            ).fetchall()
+            if limit is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM chat_messages WHERE conversation_id = ? ORDER BY created_at_utc ASC, rowid ASC LIMIT ? OFFSET ?",
+                    (conversation_id, max(1, limit), max(0, offset)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM chat_messages WHERE conversation_id = ? ORDER BY created_at_utc ASC, rowid ASC",
+                    (conversation_id,),
+                ).fetchall()
             records: list[CommandMessageRecord] = []
             for r in rows:
                 data = dict(r)
@@ -294,6 +313,7 @@ class CommandSpaceStore:
                 try:
                     meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
                 except ValueError:
+                    logger.warning("Corrupt metadata_json on chat_message %s", data.get("id"))
                     meta = {}
                 records.append(CommandMessageRecord(**data, metadata=meta))
             return records
@@ -354,44 +374,752 @@ class CommandSpaceStore:
     ) -> None:
         now = _utc_now()
         payload_json = json.dumps(payload)
-        async with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO persisted_tasks (task_id, conversation_id, project_id, payload_json, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(task_id) DO UPDATE SET
-                    conversation_id = excluded.conversation_id,
-                    project_id = excluded.project_id,
-                    payload_json = excluded.payload_json,
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (task_id, conversation_id, project_id, payload_json, now),
-            )
-            self._conn.commit()
+        state = str(payload.get("state") or "") or None
+        idempotency_key = payload.get("idempotency_key")
+        if isinstance(idempotency_key, str) and not idempotency_key.strip():
+            idempotency_key = None
+        parent_task_id = payload.get("parent_task_id")
+        agent_id = payload.get("agent_id")
+        depends_on = payload.get("depends_on") or []
 
-    async def list_tasks_for_conversation(self, conversation_id: str) -> list[dict[str, Any]]:
         async with self._lock:
-            rows = self._conn.execute(
-                "SELECT payload_json FROM persisted_tasks WHERE conversation_id = ? ORDER BY updated_at_utc DESC",
-                (conversation_id,),
-            ).fetchall()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO persisted_tasks (
+                        task_id, conversation_id, project_id, payload_json, updated_at_utc,
+                        state, idempotency_key, parent_task_id, agent_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id) DO UPDATE SET
+                        conversation_id = excluded.conversation_id,
+                        project_id = excluded.project_id,
+                        payload_json = excluded.payload_json,
+                        updated_at_utc = excluded.updated_at_utc,
+                        state = excluded.state,
+                        idempotency_key = excluded.idempotency_key,
+                        parent_task_id = excluded.parent_task_id,
+                        agent_id = excluded.agent_id
+                    """,
+                    (
+                        task_id,
+                        conversation_id,
+                        project_id,
+                        payload_json,
+                        now,
+                        state,
+                        idempotency_key,
+                        parent_task_id,
+                        agent_id,
+                    ),
+                )
+                self._conn.execute("DELETE FROM task_dependencies WHERE task_id = ?", (task_id,))
+                for dep_id in depends_on:
+                    if isinstance(dep_id, str) and dep_id.strip():
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id, created_at_utc)
+                            VALUES (?, ?, ?)
+                            """,
+                            (task_id, dep_id, now),
+                        )
+
+    async def find_task_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM persisted_tasks WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                return json.loads(row["payload_json"])
+            except ValueError:
+                logger.warning("Corrupt payload_json for idempotency_key=%s", idempotency_key)
+                return None
+
+    async def list_tasks_for_conversation(
+        self, conversation_id: str, *, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            if limit is not None:
+                rows = self._conn.execute(
+                    "SELECT payload_json FROM persisted_tasks WHERE conversation_id = ? ORDER BY updated_at_utc DESC LIMIT ?",
+                    (conversation_id, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT payload_json FROM persisted_tasks WHERE conversation_id = ? ORDER BY updated_at_utc DESC",
+                    (conversation_id,),
+                ).fetchall()
             results: list[dict[str, Any]] = []
             for r in rows:
                 try:
                     results.append(json.loads(r["payload_json"]))
                 except ValueError:
+                    logger.warning("Corrupt payload_json in persisted_tasks for conversation %s", conversation_id)
                     continue
             return results
 
     async def list_all_persisted_tasks(self) -> list[dict[str, Any]]:
         async with self._lock:
             rows = self._conn.execute(
-                "SELECT payload_json FROM persisted_tasks ORDER BY rowid ASC"
+                "SELECT task_id, payload_json FROM persisted_tasks ORDER BY rowid ASC"
             ).fetchall()
             results: list[dict[str, Any]] = []
             for r in rows:
                 try:
                     results.append(json.loads(r["payload_json"]))
                 except ValueError:
+                    logger.warning("Corrupt payload_json in persisted_tasks task_id=%s", r["task_id"])
                     continue
             return results
+
+    # --- Shared Context & Agent Memory ---
+
+    async def set_shared_context(
+        self, context_id: str, key: str, value: Any, *, author_agent_id: str | None = None
+    ) -> None:
+        now = _utc_now()
+        value_json = json.dumps(value)
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO shared_context (context_id, key, value_json, author_agent_id, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(context_id, key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        author_agent_id = excluded.author_agent_id,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (context_id, key, value_json, author_agent_id, now),
+                )
+
+    async def delete_shared_context(self, context_id: str, key: str) -> None:
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM shared_context WHERE context_id = ? AND key = ?",
+                    (context_id, key),
+                )
+
+    async def list_all_shared_context(self) -> list[dict[str, Any]]:
+        async with self._lock:
+            rows = self._conn.execute("SELECT * FROM shared_context").fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    val = json.loads(r["value_json"])
+                except ValueError:
+                    val = None
+                out.append(
+                    {
+                        "context_id": r["context_id"],
+                        "key": r["key"],
+                        "value": val,
+                        "author_agent_id": r["author_agent_id"],
+                        "updated_at_utc": r["updated_at_utc"],
+                    }
+                )
+            return out
+
+    async def set_agent_memory(self, agent_id: str, key: str, value: Any) -> None:
+        now = _utc_now()
+        value_json = json.dumps(value)
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_memory (agent_id, key, value_json, updated_at_utc)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(agent_id, key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (agent_id, key, value_json, now),
+                )
+
+    async def list_all_agent_memory(self) -> dict[str, dict[str, Any]]:
+        async with self._lock:
+            rows = self._conn.execute("SELECT * FROM agent_memory").fetchall()
+            memory: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                try:
+                    val = json.loads(r["value_json"])
+                except ValueError:
+                    val = None
+                memory.setdefault(r["agent_id"], {})[r["key"]] = val
+            return memory
+
+    # --- Agent Sessions & Assignments ---
+
+    async def upsert_agent_session(
+        self,
+        *,
+        session_id: str,
+        task_id: str,
+        agent_id: str,
+        conversation_id: str | None,
+        project_id: str | None,
+        state: str,
+        model_id: str | None = None,
+        provider_id: str | None = None,
+        iteration: int = 0,
+        checkpoint: dict[str, Any] | None = None,
+        ended_at_utc: str | None = None,
+    ) -> None:
+        now = _utc_now()
+        checkpoint_json = json.dumps(checkpoint or {})
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_sessions (
+                        session_id, task_id, agent_id, conversation_id, project_id, state,
+                        model_id, provider_id, iteration, checkpoint_json, started_at_utc, updated_at_utc, ended_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        agent_id = excluded.agent_id,
+                        state = excluded.state,
+                        model_id = excluded.model_id,
+                        provider_id = excluded.provider_id,
+                        iteration = excluded.iteration,
+                        checkpoint_json = excluded.checkpoint_json,
+                        updated_at_utc = excluded.updated_at_utc,
+                        ended_at_utc = excluded.ended_at_utc
+                    """,
+                    (
+                        session_id,
+                        task_id,
+                        agent_id,
+                        conversation_id,
+                        project_id,
+                        state,
+                        model_id,
+                        provider_id,
+                        iteration,
+                        checkpoint_json,
+                        now,
+                        now,
+                        ended_at_utc,
+                    ),
+                )
+
+    async def list_agent_sessions(self, *, task_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        async with self._lock:
+            if task_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_sessions WHERE task_id = ? ORDER BY updated_at_utc DESC LIMIT ?",
+                    (task_id, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_sessions ORDER BY updated_at_utc DESC LIMIT ?",
+                    (max(1, limit),),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["checkpoint"] = json.loads(d.pop("checkpoint_json", "{}"))
+                except ValueError:
+                    d["checkpoint"] = {}
+                out.append(d)
+            return out
+
+    async def record_agent_assignment(
+        self,
+        *,
+        task_id: str,
+        agent_id: str,
+        model_profile_id: str | None = None,
+        assigned_by: str = "scheduler",
+        reason: str = "",
+    ) -> None:
+        now = _utc_now()
+        assign_id = f"assign-{uuid4().hex[:10]}"
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_assignments (id, task_id, agent_id, model_profile_id, assigned_by, reason, created_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (assign_id, task_id, agent_id, model_profile_id, assigned_by, reason, now),
+                )
+
+    # --- Model Usage, Execution Logs, Tool Calls, Errors ---
+
+    async def record_model_usage(
+        self,
+        *,
+        provider_id: str,
+        model_id: str,
+        model_name: str = "",
+        task_id: str | None = None,
+        agent_id: str | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        latency_ms: float = 0.0,
+        ttft_ms: float | None = None,
+        tokens_per_second: float | None = None,
+        load_duration_ms: float | None = None,
+        success: bool = True,
+        error_category: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        now = _utc_now()
+        row_id = f"mu-{uuid4().hex[:10]}"
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO model_usage_logs (
+                        id, task_id, agent_id, provider_id, model_id, model_name,
+                        prompt_tokens, completion_tokens, total_tokens, latency_ms,
+                        ttft_ms, tokens_per_second, load_duration_ms, success,
+                        error_category, error_message, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row_id,
+                        task_id,
+                        agent_id,
+                        provider_id,
+                        model_id,
+                        model_name,
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens,
+                        latency_ms,
+                        ttft_ms,
+                        tokens_per_second,
+                        load_duration_ms,
+                        1 if success else 0,
+                        error_category,
+                        error_message,
+                        now,
+                    ),
+                )
+
+    async def list_model_usage_logs(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        async with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM model_usage_logs ORDER BY created_at_utc DESC, rowid DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    async def record_execution_log(
+        self,
+        *,
+        log_id: str,
+        task_id: str,
+        agent_id: str,
+        event: str,
+        detail: str = "",
+        level: str = "INFO",
+        metadata: dict[str, Any] | None = None,
+        timestamp_utc: str | None = None,
+    ) -> None:
+        ts = timestamp_utc or _utc_now()
+        meta_json = json.dumps(metadata or {})
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO execution_logs (
+                        id, task_id, agent_id, event, detail, level, metadata_json, timestamp_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (log_id, task_id, agent_id, event, detail, level, meta_json, ts),
+                )
+
+    async def list_execution_logs(
+        self, *, task_id: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            if task_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM execution_logs WHERE task_id = ? ORDER BY timestamp_utc DESC, rowid DESC LIMIT ?",
+                    (task_id, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM execution_logs ORDER BY timestamp_utc DESC, rowid DESC LIMIT ?",
+                    (max(1, limit),),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
+                except ValueError:
+                    d["metadata"] = {}
+                out.append(d)
+            return list(reversed(out))
+
+    async def record_tool_call(
+        self,
+        *,
+        audit_id: str,
+        task_id: str | None,
+        agent_id: str,
+        tool_id: str,
+        category: str,
+        allowed: bool,
+        requires_approval: bool,
+        approved_by: str | None,
+        success: bool,
+        duration_ms: float,
+        arguments: dict[str, Any],
+        output: Any = None,
+        error: str | None = None,
+        timestamp_utc: str | None = None,
+    ) -> None:
+        ts = timestamp_utc or _utc_now()
+        args_json = json.dumps(arguments, default=str)
+        out_json = json.dumps(output, default=str) if output is not None else "{}"
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO tool_calls (
+                        id, task_id, agent_id, tool_id, category, allowed, requires_approval,
+                        approved_by, success, duration_ms, arguments_json, output_json, error, timestamp_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        audit_id,
+                        task_id,
+                        agent_id,
+                        tool_id,
+                        category,
+                        1 if allowed else 0,
+                        1 if requires_approval else 0,
+                        approved_by,
+                        1 if success else 0,
+                        duration_ms,
+                        args_json,
+                        out_json,
+                        error,
+                        ts,
+                    ),
+                )
+
+    async def list_tool_calls(
+        self, *, agent_id: str | None = None, task_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if agent_id:
+                clauses.append("agent_id = ?")
+                params.append(agent_id)
+            if task_id:
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, limit))
+            rows = self._conn.execute(
+                f"SELECT * FROM tool_calls {where} ORDER BY timestamp_utc DESC, rowid DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["arguments"] = json.loads(d.pop("arguments_json", "{}"))
+                except ValueError:
+                    d["arguments"] = {}
+                try:
+                    d["output"] = json.loads(d.pop("output_json", "{}"))
+                except ValueError:
+                    d["output"] = {}
+                d["allowed"] = bool(d["allowed"])
+                d["requires_approval"] = bool(d["requires_approval"])
+                d["success"] = bool(d["success"])
+                out.append(d)
+            return out
+
+    # --- QA Results, Approvals, GitHub Publications, Error Retries ---
+
+    async def record_qa_result(
+        self,
+        *,
+        task_id: str,
+        project_id: str | None,
+        passed: bool,
+        passed_checks: list[str],
+        failed_checks: list[str],
+        warnings: list[str],
+        evidence: dict[str, Any],
+        suggested_corrections: list[str],
+        duration_ms: float = 0.0,
+    ) -> str:
+        now = _utc_now()
+        qa_id = f"qa-{uuid4().hex[:10]}"
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO qa_results (
+                        id, task_id, project_id, passed, passed_checks_json, failed_checks_json,
+                        warnings_json, evidence_json, suggested_corrections_json, duration_ms, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        qa_id,
+                        task_id,
+                        project_id,
+                        1 if passed else 0,
+                        json.dumps(passed_checks),
+                        json.dumps(failed_checks),
+                        json.dumps(warnings),
+                        json.dumps(evidence, default=str),
+                        json.dumps(suggested_corrections),
+                        duration_ms,
+                        now,
+                    ),
+                )
+        return qa_id
+
+    async def list_qa_results(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        async with self._lock:
+            if task_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM qa_results WHERE task_id = ? ORDER BY created_at_utc DESC LIMIT ?",
+                    (task_id, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM qa_results ORDER BY created_at_utc DESC LIMIT ?",
+                    (max(1, limit),),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "id": r["id"],
+                        "task_id": r["task_id"],
+                        "project_id": r["project_id"],
+                        "passed": bool(r["passed"]),
+                        "passed_checks": json.loads(r["passed_checks_json"]),
+                        "failed_checks": json.loads(r["failed_checks_json"]),
+                        "warnings": json.loads(r["warnings_json"]),
+                        "evidence": json.loads(r["evidence_json"]),
+                        "suggested_corrections": json.loads(r["suggested_corrections_json"]),
+                        "duration_ms": r["duration_ms"],
+                        "created_at_utc": r["created_at_utc"],
+                    }
+                )
+            return out
+
+    async def create_approval_record(
+        self,
+        *,
+        task_id: str | None,
+        action: str,
+        requested_by: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        approval_id = f"apr-{uuid4().hex[:10]}"
+        meta_json = json.dumps(metadata or {}, default=str)
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO approval_records (
+                        id, task_id, action, requested_by, status, metadata_json, created_at_utc
+                    ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (approval_id, task_id, action, requested_by, meta_json, now),
+                )
+        return {
+            "id": approval_id,
+            "task_id": task_id,
+            "action": action,
+            "requested_by": requested_by,
+            "status": "pending",
+            "approved_by": None,
+            "comment": None,
+            "metadata": dict(metadata or {}),
+            "created_at_utc": now,
+            "decided_at_utc": None,
+        }
+
+    async def decide_approval_record(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        approved_by: str,
+        comment: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        status = "approved" if approved else "rejected"
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM approval_records WHERE id = ?", (approval_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE approval_records
+                    SET status = ?, approved_by = ?, comment = ?, decided_at_utc = ?
+                    WHERE id = ?
+                    """,
+                    (status, approved_by, comment, now, approval_id),
+                )
+            updated = self._conn.execute(
+                "SELECT * FROM approval_records WHERE id = ?", (approval_id,)
+            ).fetchone()
+            d = dict(updated)
+            d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
+            return d
+
+    async def list_approval_records(
+        self, *, task_id: str | None = None, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if task_id:
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            if status:
+                clauses.append("status = ?")
+                params.append(status)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, limit))
+            rows = self._conn.execute(
+                f"SELECT * FROM approval_records {where} ORDER BY created_at_utc DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
+                except ValueError:
+                    d["metadata"] = {}
+                out.append(d)
+            return out
+
+    async def upsert_github_publication(
+        self,
+        *,
+        pub_id: str | None = None,
+        task_id: str | None,
+        project_id: str | None,
+        owner: str = "",
+        repo: str = "",
+        branch: str = "",
+        base_branch: str = "main",
+        commit_sha: str | None = None,
+        pr_number: int | None = None,
+        pr_url: str | None = None,
+        status: str = "pending",
+        error: str | None = None,
+    ) -> str:
+        now = _utc_now()
+        pid = pub_id or f"ghpub-{uuid4().hex[:10]}"
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO github_publications (
+                        id, task_id, project_id, owner, repo, branch, base_branch,
+                        commit_sha, pr_number, pr_url, status, error, created_at_utc, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        owner = COALESCE(NULLIF(excluded.owner, ''), github_publications.owner),
+                        repo = COALESCE(NULLIF(excluded.repo, ''), github_publications.repo),
+                        branch = COALESCE(NULLIF(excluded.branch, ''), github_publications.branch),
+                        commit_sha = COALESCE(excluded.commit_sha, github_publications.commit_sha),
+                        pr_number = COALESCE(excluded.pr_number, github_publications.pr_number),
+                        pr_url = COALESCE(excluded.pr_url, github_publications.pr_url),
+                        status = excluded.status,
+                        error = excluded.error,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        pid,
+                        task_id,
+                        project_id,
+                        owner,
+                        repo,
+                        branch,
+                        base_branch,
+                        commit_sha,
+                        pr_number,
+                        pr_url,
+                        status,
+                        error,
+                        now,
+                        now,
+                    ),
+                )
+        return pid
+
+    async def list_github_publications(
+        self, *, project_id: str | None = None, task_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if project_id:
+                clauses.append("project_id = ?")
+                params.append(project_id)
+            if task_id:
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, limit))
+            rows = self._conn.execute(
+                f"SELECT * FROM github_publications {where} ORDER BY updated_at_utc DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    async def record_error_retry(
+        self,
+        *,
+        task_id: str,
+        attempt: int,
+        failure_category: str,
+        error_message: str,
+        retryable: bool,
+        backoff_seconds: float,
+    ) -> None:
+        now = _utc_now()
+        row_id = f"err-{uuid4().hex[:10]}"
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO error_retries (
+                        id, task_id, attempt, failure_category, error_message, retryable, backoff_seconds, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (row_id, task_id, attempt, failure_category, error_message, 1 if retryable else 0, backoff_seconds, now),
+                )
+
+    async def list_error_retries(self, *, task_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        async with self._lock:
+            if task_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM error_retries WHERE task_id = ? ORDER BY created_at_utc DESC LIMIT ?",
+                    (task_id, max(1, limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM error_retries ORDER BY created_at_utc DESC LIMIT ?",
+                    (max(1, limit),),
+                ).fetchall()
+            return [dict(r) for r in rows]

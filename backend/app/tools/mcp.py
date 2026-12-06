@@ -145,6 +145,28 @@ class HttpMCPTransport(MCPTransport):
         return data.get("result")
 
 
+_SAFE_MCP_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "NODE_PATH",
+        "VIRTUAL_ENV",
+    }
+)
+
+
 class StdioMCPTransport(MCPTransport):
     """Subprocess stdio JSON-RPC 2.0 MCP client transport (single-session request)."""
 
@@ -168,7 +190,8 @@ class StdioMCPTransport(MCPTransport):
         if exe is None:
             raise ToolExecutionError(f"MCP executable '{self._command}' not found on PATH")
 
-        env = os.environ.copy()
+        # Never leak unrelated host API keys/tokens into external MCP stdio processes.
+        env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_MCP_ENV_KEYS}
         env.update(self._env_overrides)
         proc = await asyncio.create_subprocess_exec(
             exe,
@@ -181,12 +204,24 @@ class StdioMCPTransport(MCPTransport):
         )
         try:
             init_req = json.dumps(
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "violet-orchestrator", "version": "0.6.0"},
+                    },
+                }
+            )
+            init_notif = json.dumps(
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
             )
             call_req = json.dumps(
                 {"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}
             )
-            stdin_bytes = f"{init_req}\n{call_req}\n".encode("utf-8")
+            stdin_bytes = f"{init_req}\n{init_notif}\n{call_req}\n".encode("utf-8")
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(input=stdin_bytes),
                 timeout=self._timeout_seconds,
@@ -195,6 +230,10 @@ class StdioMCPTransport(MCPTransport):
             proc.kill()
             await proc.communicate()
             raise ToolExecutionError(f"MCP stdio call timed out after {self._timeout_seconds}s") from exc
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.communicate()
+            raise
 
         lines = [line.strip() for line in stdout_b.decode("utf-8", errors="replace").splitlines() if line.strip()]
         for raw in reversed(lines):
@@ -220,6 +259,23 @@ class MCPProxyOutput(BaseModel):
     tool_name: str
     content: list[dict[str, Any]] = Field(default_factory=list)
     is_error: bool = False
+
+
+_MUTATING_MCP_VERBS = (
+    "create",
+    "update",
+    "push",
+    "merge",
+    "delete",
+    "write",
+    "edit",
+    "remove",
+    "fork",
+    "move",
+    "copy",
+    "commit",
+    "add_",
+)
 
 
 class MCPProxyTool(BaseTool):
@@ -264,16 +320,21 @@ class MCPProxyTool(BaseTool):
         self, validated_input: BaseModel, context: ToolExecutionContext
     ) -> MCPProxyOutput:
         assert isinstance(validated_input, MCPProxyInput)
+        lowered_name = self._remote_name.lower()
         if (
             self._server.id == "github"
             and not self._github_write_enabled
             and any(
-                kw in self._remote_name.lower()
+                kw in lowered_name
                 for kw in ("create", "update", "push", "merge", "delete", "write")
             )
         ):
             raise ToolPermissionDeniedError(
                 f"GitHub MCP write tool '{self._remote_name}' is blocked while github_write_enabled is False"
+            )
+        if self._server.read_only and any(kw in lowered_name for kw in _MUTATING_MCP_VERBS):
+            raise ToolPermissionDeniedError(
+                f"MCP tool '{self._remote_name}' is blocked because server '{self._server.id}' is read_only"
             )
 
         result = await self._transport.request(

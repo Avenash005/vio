@@ -28,7 +28,7 @@ from app.models.schemas import (
 )
 
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
 INTERACTIONS_ENDPOINT = "/v1beta/interactions"
 
 
@@ -46,50 +46,88 @@ def _build_gemini_interactions_payload(
     stream: bool = False,
 ) -> dict[str, Any]:
     system_messages: list[str] = []
-    turns: list[dict[str, Any]] = []
+    steps_input: list[dict[str, Any]] = []
+    unsigned_call_ids: set[str] = set()
     for msg in request.messages:
         if msg.role == "system":
             if msg.content:
                 system_messages.append(msg.content)
         elif msg.role == "tool":
-            turns.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "function_result",
-                            "call_id": msg.tool_call_id or "tool_call",
-                            "name": msg.tool_name or "tool",
-                            "result": msg.content,
-                        }
-                    ],
-                }
-            )
-        elif msg.role == "assistant" and msg.tool_calls:
-            parts: list[dict[str, Any]] = []
-            if msg.content:
-                parts.append({"type": "text", "text": msg.content})
-            for tc in msg.tool_calls:
-                parts.append(
+            if msg.tool_call_id and msg.tool_call_id in unsigned_call_ids:
+                steps_input.append(
                     {
-                        "type": "function_call",
-                        "id": tc.id,
-                        "name": tc.name,
-                        "arguments": tc.arguments,
+                        "type": "text",
+                        "text": f"[Tool `{msg.tool_name or 'tool'}` result]: {msg.content}",
                     }
                 )
-            turns.append({"role": "model", "content": parts})
+            else:
+                steps_input.append(
+                    {
+                        "type": "function_result",
+                        "call_id": msg.tool_call_id or "tool_call",
+                        "name": msg.tool_name or "tool",
+                        "result": msg.content,
+                    }
+                )
+        elif msg.role == "assistant" and msg.tool_calls:
+            if any((not tc.thought_signature and tc.source_provider != "gemini") for tc in msg.tool_calls):
+                summary_parts: list[str] = []
+                if msg.content:
+                    summary_parts.append(msg.content)
+                for tc in msg.tool_calls:
+                    unsigned_call_ids.add(tc.id)
+                    summary_parts.append(
+                        f"[Tool call `{tc.name}` args={json.dumps(tc.arguments)}]"
+                    )
+                steps_input.append(
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "\n".join(summary_parts)}],
+                    }
+                )
+            else:
+                if msg.content:
+                    steps_input.append(
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "text", "text": msg.content}],
+                        }
+                    )
+                for tc in msg.tool_calls:
+                    steps_input.append(
+                        {"type": "thought", "signature": tc.thought_signature}
+                    )
+                    steps_input.append(
+                        {
+                            "type": "function_call",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        }
+                    )
+        elif msg.role == "assistant":
+            if msg.content:
+                steps_input.append(
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": msg.content}],
+                    }
+                )
         else:
-            gemini_role = "model" if msg.role == "assistant" else "user"
-            turns.append({"role": gemini_role, "content": msg.content})
+            if msg.content:
+                steps_input.append({"type": "text", "text": msg.content})
 
-    if not turns and system_messages:
+    if not steps_input and system_messages:
         input_value: str | list[dict[str, Any]] = "\n\n".join(system_messages)
         system_messages = []
-    elif len(turns) == 1 and turns[0]["role"] == "user" and isinstance(turns[0]["content"], str):
-        input_value = turns[0]["content"]
+    elif (
+        len(steps_input) == 1
+        and steps_input[0].get("type") == "text"
+        and isinstance(steps_input[0].get("text"), str)
+    ):
+        input_value = steps_input[0]["text"]
     else:
-        input_value = turns
+        input_value = steps_input
 
     gen_config: dict[str, Any] = {"temperature": request.temperature}
     if request.max_tokens is not None:
@@ -173,9 +211,9 @@ def _extract_interactions_tool_calls(outputs: Any) -> list[ToolCallRequest]:
     if not isinstance(outputs, list):
         return []
     calls: list[ToolCallRequest] = []
-    for idx, item in enumerate(outputs):
-        if not isinstance(item, dict):
-            continue
+    pending_signature: str | None = None
+
+    def _parse_call(item: dict[str, Any], idx: int, sig: str | None) -> ToolCallRequest | None:
         if item.get("type") in {"function_call", "tool_call"} and isinstance(item.get("name"), str):
             raw_args = item.get("arguments")
             if isinstance(raw_args, str) and raw_args.strip():
@@ -184,12 +222,38 @@ def _extract_interactions_tool_calls(outputs: Any) -> list[ToolCallRequest]:
                 except ValueError:
                     raw_args = {}
             args = raw_args if isinstance(raw_args, dict) else {}
-            call_id = (
-                item.get("id")
-                or item.get("call_id")
-                or f"gem_{idx + 1}"
+            call_id = item.get("id") or item.get("call_id") or f"gem_{idx + 1}"
+            item_sig = item.get("thought_signature") or item.get("signature") or sig
+            return ToolCallRequest(
+                id=str(call_id),
+                name=item["name"],
+                arguments=args,
+                thought_signature=str(item_sig) if isinstance(item_sig, str) and item_sig else None,
+                source_provider="gemini",
             )
-            calls.append(ToolCallRequest(id=str(call_id), name=item["name"], arguments=args))
+        return None
+
+    for idx, item in enumerate(outputs):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "thought":
+            sig = item.get("signature")
+            if isinstance(sig, str) and sig:
+                pending_signature = sig
+            continue
+        parsed = _parse_call(item, idx, pending_signature)
+        if parsed is not None:
+            calls.append(parsed)
+            pending_signature = None
+            continue
+        content = item.get("content")
+        if isinstance(content, list):
+            for p_idx, part in enumerate(content):
+                if isinstance(part, dict):
+                    nested = _parse_call(part, idx * 100 + p_idx, pending_signature)
+                    if nested is not None:
+                        calls.append(nested)
+                        pending_signature = None
     return calls
 
 
@@ -199,10 +263,11 @@ def _extract_interactions_result(
     if not isinstance(data, dict):
         return "", None, TokenUsage(), []
     outputs = data.get("outputs")
-    text = _extract_interactions_output_text(outputs)
+    items = outputs if isinstance(outputs, list) and outputs else data.get("steps")
+    text = _extract_interactions_output_text(items)
     if not text and isinstance(data.get("output_text"), str):
         text = data["output_text"]
-    tool_calls = _extract_interactions_tool_calls(outputs)
+    tool_calls = _extract_interactions_tool_calls(items)
     status = data.get("status")
     finish_reason = (
         status
@@ -233,7 +298,7 @@ class GeminiProvider(BaseModelProvider):
         start = time.perf_counter()
         try:
             async def _probe() -> None:
-                async with self._build_client(timeout_seconds=5.0) as client:
+                async with self._acquire_client(timeout_seconds=5.0) as client:
                     response = await client.get(
                         "/v1beta/models", headers=self._headers(api_key)
                     )
@@ -267,10 +332,16 @@ class GeminiProvider(BaseModelProvider):
         api_key = self._require_api_key()
 
         async def _list() -> list[DiscoveredModel]:
-            async with self._build_client(timeout_seconds=10.0) as client:
+            async with self._acquire_client(timeout_seconds=10.0) as client:
                 response = await client.get("/v1beta/models", headers=self._headers(api_key))
                 self._raise_for_status(response, secret=api_key)
-                data = response.json()
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    raise ProviderResponseError(
+                        "Invalid JSON from Gemini model discovery",
+                        provider_id=self.provider_id,
+                    ) from exc
                 raw_models = data.get("models", []) if isinstance(data, dict) else []
                 discovered: list[DiscoveredModel] = []
                 for item in raw_models:
@@ -305,7 +376,7 @@ class GeminiProvider(BaseModelProvider):
 
         async def _call() -> InferenceResponse:
             start = time.perf_counter()
-            async with self._build_client(request.timeout_seconds) as client:
+            async with self._acquire_client(request.timeout_seconds) as client:
                 response = await client.post(
                     INTERACTIONS_ENDPOINT, json=payload, headers=self._headers(api_key)
                 )
@@ -354,7 +425,7 @@ class GeminiProvider(BaseModelProvider):
         current_sse_event: str | None = None
 
         try:
-            async with self._build_client(request.timeout_seconds) as client:
+            async with self._acquire_client(request.timeout_seconds) as client:
                 async with client.stream(
                     "POST", INTERACTIONS_ENDPOINT, json=payload, headers=self._headers(api_key)
                 ) as response:

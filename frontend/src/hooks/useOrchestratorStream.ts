@@ -45,6 +45,8 @@ export function useOrchestratorStream(enabled = true): { reconnect: () => void }
             void queryClient.invalidateQueries({ queryKey: ["orchestrator"] });
             void queryClient.invalidateQueries({ queryKey: ["agents"] });
             void queryClient.invalidateQueries({ queryKey: ["command"] });
+            void queryClient.invalidateQueries({ queryKey: ["tools"] });
+            void queryClient.invalidateQueries({ queryKey: ["models"] });
           }
         } catch {
           // Ignore malformed keep-alive comments/frames

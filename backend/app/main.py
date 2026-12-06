@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import hmac
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.agents.registry import AgentRegistry
 from app.api.router import api_v1_router
@@ -71,7 +73,7 @@ def create_app(
     )
     resolved_ollama = ollama_client or OllamaClient(
         base_url=resolved_settings.ollama.base_url,
-        timeout_seconds=resolved_settings.ollama.timeout_seconds,
+        timeout_seconds=resolved_settings.ollama.health_timeout_seconds,
     )
     resolved_credentials = credential_resolver or CredentialResolver(EnvSettings())
     resolved_provider_manager = provider_manager or ProviderManager(
@@ -84,16 +86,20 @@ def create_app(
         settings=resolved_settings,
         ollama_client=resolved_ollama,
     )
+    resolved_command_store = command_store or CommandSpaceStore(resolved_settings.db_path)
     resolved_gateway = model_gateway or ModelGateway(
         model_registry=resolved_models,
         provider_manager=resolved_provider_manager,
         router=resolved_router,
+        usage_store=resolved_command_store,
     )
+    resolved_gateway.set_usage_store(resolved_command_store)
 
     resolved_tool_registry = tool_registry or build_default_tool_registry(
         resolved_settings, resolved_credentials
     )
-    resolved_audit_store = tool_audit_store or ToolAuditLogStore()
+    resolved_audit_store = tool_audit_store or ToolAuditLogStore(command_store=resolved_command_store)
+    resolved_audit_store.set_command_store(resolved_command_store)
     resolved_tool_executor = tool_executor or ToolExecutor(
         settings=resolved_settings,
         agent_registry=resolved_agents,
@@ -104,10 +110,9 @@ def create_app(
         resolved_settings, resolved_tool_registry, resolved_credentials
     )
 
-    context_store = SharedContextStore()
+    context_store = SharedContextStore(command_store=resolved_command_store)
     message_bus = MessageBus(agent_registry=resolved_agents)
-    log_store = ExecutionLogStore()
-    resolved_command_store = command_store or CommandSpaceStore(resolved_settings.db_path)
+    log_store = ExecutionLogStore(command_store=resolved_command_store)
     worktree_manager = WorktreeManager(
         repo_root=resolved_settings.project_root,
         workspace_dir=resolved_settings.workspace_dir,
@@ -118,7 +123,9 @@ def create_app(
         git_engine=GitEngine(),
         worktree_manager=worktree_manager,
         audit_store=resolved_audit_store,
+        command_store=resolved_command_store,
     )
+    resolved_github_engine.set_command_store(resolved_command_store)
     register_github_engine_tools(resolved_tool_registry, resolved_github_engine)
     permission_enforcer = PermissionEnforcer(resolved_settings.security)
     agent_runtime = AgentRuntime(
@@ -130,6 +137,7 @@ def create_app(
         log_store=log_store,
         tool_registry=resolved_tool_registry,
         tool_executor=resolved_tool_executor,
+        command_store=resolved_command_store,
     )
     resolved_scheduler = task_scheduler or TaskScheduler(
         settings=resolved_settings,
@@ -170,6 +178,7 @@ def create_app(
             yield
         finally:
             await resolved_scheduler.stop()
+            await resolved_provider_manager.aclose()
             resolved_command_store.close()
             logger.info("Shutting down %s", resolved_settings.platform.name)
 
@@ -191,6 +200,21 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def api_token_auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        expected_token = resolved_credentials.get_secret("VIOLET_API_TOKEN")
+        if expected_token and request.url.path.startswith("/api/v1") and request.url.path != "/api/v1/health":
+            auth_hdr = request.headers.get("authorization", "")
+            bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            alt_hdr = request.headers.get("x-violet-token", "").strip()
+            candidate = bearer or alt_hdr
+            if not candidate or not hmac.compare_digest(candidate, expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: invalid or missing API token"},
+                )
+        return await call_next(request)
 
     app.state.settings = resolved_settings
     app.state.agent_registry = resolved_agents

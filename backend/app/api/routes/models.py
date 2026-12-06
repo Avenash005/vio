@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 
 from app.api.dependencies import (
     get_app_settings,
+    get_command_store,
     get_model_gateway,
     get_model_registry,
     get_model_router,
@@ -17,6 +18,7 @@ from app.api.dependencies import (
     get_provider_manager,
 )
 from app.core.config import AppSettings
+from app.storage.store import CommandSpaceStore
 from app.models.errors import (
     NoEligibleModelError,
     ProviderAuthError,
@@ -36,6 +38,8 @@ from app.models.schemas import (
     ModelListResponse,
     ModelUsageResponse,
     OllamaConnectivityStatus,
+    OllamaLoadRequest,
+    OllamaRunningStatus,
     ProviderHealthListResponse,
     ProviderListResponse,
     RoutingDecision,
@@ -132,6 +136,56 @@ async def get_ollama_status(
     return await ollama_client.check_connectivity()
 
 
+@router.get(
+    "/ollama/running",
+    response_model=OllamaRunningStatus,
+    summary="Inspect currently VRAM-loaded Ollama models (/api/ps)",
+)
+async def get_ollama_running(
+    ollama_client: OllamaClient = Depends(get_ollama_client),
+) -> OllamaRunningStatus:
+    """List models currently loaded in Ollama GPU/RAM memory."""
+    return await ollama_client.list_running_models()
+
+
+@router.post(
+    "/ollama/load",
+    summary="Preload a local Ollama model with configurable keep_alive",
+)
+async def load_ollama_model(
+    request: OllamaLoadRequest,
+    ollama_client: OllamaClient = Depends(get_ollama_client),
+) -> dict[str, object]:
+    """Warm up an Ollama model into VRAM with keep_alive."""
+    try:
+        result = await ollama_client.set_model_keep_alive(request.model, keep_alive=request.keep_alive)
+        return {"status": "loaded", "model": request.model, "keep_alive": request.keep_alive, "detail": result}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to load Ollama model '{request.model}': {exc}",
+        ) from exc
+
+
+@router.post(
+    "/ollama/unload",
+    summary="Unload a local Ollama model from VRAM (keep_alive=0)",
+)
+async def unload_ollama_model(
+    request: OllamaLoadRequest,
+    ollama_client: OllamaClient = Depends(get_ollama_client),
+) -> dict[str, object]:
+    """Immediately release VRAM held by an Ollama model."""
+    try:
+        result = await ollama_client.set_model_keep_alive(request.model, keep_alive=0)
+        return {"status": "unloaded", "model": request.model, "detail": result}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to unload Ollama model '{request.model}': {exc}",
+        ) from exc
+
+
 @router.post(
     "/route",
     response_model=RoutingDecision,
@@ -140,10 +194,15 @@ async def get_ollama_status(
 async def route_model(
     request: RoutingRequest,
     model_router: ModelRouter = Depends(get_model_router),
+    gateway: ModelGateway = Depends(get_model_gateway),
 ) -> RoutingDecision:
     """Evaluate configured models and return the winning routing decision and fallbacks."""
     try:
-        return await model_router.route(request)
+        return await model_router.route(
+            request,
+            active_local_vram_mb=gateway.active_local_vram_mb,
+            active_local_large_models=gateway.active_local_large_models,
+        )
     except NoEligibleModelError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -213,5 +272,18 @@ async def stream_completion(
 def get_model_usage(
     gateway: ModelGateway = Depends(get_model_gateway),
 ) -> ModelUsageResponse:
-    """Return real in-memory request, failure, token, and latency statistics."""
+    """Return real in-memory request, failure, token, TTFT, TPS, and latency statistics."""
     return gateway.get_usage_summary()
+
+
+@router.get(
+    "/usage/history",
+    summary="Inspect persisted model inference usage logs from SQLite",
+)
+async def get_model_usage_history(
+    limit: int = Query(default=100, ge=1, le=1000),
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> dict[str, object]:
+    """Return persisted model usage telemetry including TTFT, TPS, and failure diagnostics."""
+    logs = await command_store.list_model_usage_logs(limit=limit)
+    return {"count": len(logs), "logs": logs}

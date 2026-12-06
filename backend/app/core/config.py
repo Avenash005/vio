@@ -50,7 +50,10 @@ class OllamaSettingsConfig(BaseModel):
     """Ollama client defaults from YAML config."""
 
     base_url: str = "http://127.0.0.1:11434"
-    timeout_seconds: float = Field(default=5.0, gt=0.1, le=120.0)
+    timeout_seconds: float = Field(default=90.0, gt=0.1, le=600.0)
+    health_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
+    keep_alive: str = "5m"
+    default_num_ctx: int = Field(default=8192, ge=512, le=131072)
     require_approval_for_pull: bool = True
 
 
@@ -79,7 +82,7 @@ class EnvSettings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", str(_default_project_root() / ".env")),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -96,7 +99,8 @@ class EnvSettings(BaseSettings):
     violet_db_path: Path | None = None
     violet_max_concurrent_slots: int | None = Field(default=None, ge=1, le=32)
     violet_ollama_base_url: str | None = None
-    violet_ollama_timeout_seconds: float | None = Field(default=None, gt=0.1, le=120.0)
+    violet_ollama_timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
+    violet_api_token: SecretStr | None = None
 
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
@@ -131,6 +135,7 @@ class AppSettings(BaseModel):
     ollama: OllamaSettingsConfig
     security: SecurityPolicyConfig
     configured_secrets: dict[str, bool]
+    api_auth_enabled: bool = False
 
     @property
     def agents_config_path(self) -> Path:
@@ -183,6 +188,7 @@ class CredentialResolver:
                 "GEMINI_API_KEY": self._env_settings.gemini_api_key,
                 "OPENROUTER_API_KEY": self._env_settings.openrouter_api_key,
                 "GITHUB_TOKEN": self._env_settings.github_token,
+                "VIOLET_API_TOKEN": self._env_settings.violet_api_token,
             }
             secret = attr_map.get(env_var_name)
             if secret is not None:
@@ -213,7 +219,7 @@ def build_app_settings(
     workspace_dir = _resolve_dir(env.violet_workspace_dir, "workspace", root)
     log_dir = _resolve_dir(env.violet_log_dir, "logs", root)
     db_path = (
-        env.violet_db_path.resolve()
+        (env.violet_db_path.resolve() if env.violet_db_path.is_absolute() else (root / env.violet_db_path).resolve())
         if env.violet_db_path is not None
         else (workspace_dir / "violet_orchestrator.db").resolve()
     )
@@ -266,6 +272,7 @@ def build_app_settings(
         ollama=ollama_cfg,
         security=yaml_cfg.security,
         configured_secrets=configured_secrets,
+        api_auth_enabled=_has_secret_env("VIOLET_API_TOKEN", env),
     )
 
 

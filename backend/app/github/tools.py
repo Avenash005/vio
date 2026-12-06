@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -21,7 +21,10 @@ from app.github.schemas import (
     GitInitRequest,
     GitPushRequest,
     GitRemoteRequest,
+    IssueCreateRequest,
     PullRequestCreateRequest,
+    PullRequestMergeRequest,
+    PullRequestReviewRequest,
 )
 from app.tools.base import BaseTool
 from app.tools.errors import (
@@ -514,6 +517,150 @@ class GitPushBranchTool(BaseTool):
             raise ToolExecutionError(str(exc)) from exc
 
 
+class _SubmitPRReviewInput(BaseModel):
+    owner: str = Field(min_length=1)
+    repo: str = Field(min_length=1)
+    pull_number: int = Field(ge=1)
+    event: Literal["COMMENT", "APPROVE", "REQUEST_CHANGES"] = "COMMENT"
+    body: str = ""
+
+
+class GitHubSubmitPRReviewTool(BaseTool):
+    id = "github.submit_pr_review"
+    name = "Submit GitHub PR Review (Approval-Gated)"
+    category = "github"
+    description = "Submit a pull request review on GitHub (requires github_write_enabled and explicit approval)."
+    input_model = _SubmitPRReviewInput
+    output_model = _DictOutput
+    required_permissions = ("repo:read",)
+    allowed_agent_ids = ("git_manager", "code_reviewer", "security_reviewer")
+    requires_approval = True
+    approval_action = "github_submit_review"
+
+    def __init__(self, engine: GitHubEngineeringEngine) -> None:
+        self._engine = engine
+
+    async def run(self, validated_input: BaseModel, context: ToolExecutionContext) -> _DictOutput:
+        assert isinstance(validated_input, _SubmitPRReviewInput)
+        try:
+            res = await self._engine.submit_pull_request_review(
+                validated_input.owner,
+                validated_input.repo,
+                validated_input.pull_number,
+                PullRequestReviewRequest(
+                    event=validated_input.event,
+                    body=validated_input.body,
+                    task_id=context.task_id,
+                    agent_id=context.agent_id,
+                    approved=True,
+                    approved_by=f"task:{context.task_id or 'executor'}",
+                ),
+            )
+            return _DictOutput(data=res)
+        except (GitHubWriteDisabledError, ProtectedBranchError) as exc:
+            raise ToolPermissionDeniedError(str(exc)) from exc
+        except GitApprovalRequiredError as exc:
+            raise ToolApprovalRequiredError(str(exc), approval_action=exc.action) from exc
+        except GitHubEngineError as exc:
+            raise ToolExecutionError(str(exc)) from exc
+
+
+class _MergePRInput(BaseModel):
+    owner: str = Field(min_length=1)
+    repo: str = Field(min_length=1)
+    pull_number: int = Field(ge=1)
+    merge_method: Literal["merge", "squash", "rebase"] = "squash"
+    commit_title: str | None = None
+
+
+class GitHubMergePullRequestTool(BaseTool):
+    id = "github.merge_pull_request"
+    name = "Merge GitHub Pull Request (Approval-Gated)"
+    category = "github"
+    description = "Merge a pull request on GitHub (requires github_write_enabled and explicit approval)."
+    input_model = _MergePRInput
+    output_model = _DictOutput
+    required_permissions = ("git:commit_local",)
+    allowed_agent_ids = ("git_manager",)
+    requires_approval = True
+    approval_action = "merge_pull_request"
+
+    def __init__(self, engine: GitHubEngineeringEngine) -> None:
+        self._engine = engine
+
+    async def run(self, validated_input: BaseModel, context: ToolExecutionContext) -> _DictOutput:
+        assert isinstance(validated_input, _MergePRInput)
+        try:
+            res = await self._engine.merge_pull_request(
+                validated_input.owner,
+                validated_input.repo,
+                validated_input.pull_number,
+                PullRequestMergeRequest(
+                    merge_method=validated_input.merge_method,
+                    commit_title=validated_input.commit_title,
+                    task_id=context.task_id,
+                    agent_id=context.agent_id,
+                    approved=True,
+                    approved_by=f"task:{context.task_id or 'executor'}",
+                ),
+            )
+            return _DictOutput(data=res)
+        except (GitHubWriteDisabledError, ProtectedBranchError) as exc:
+            raise ToolPermissionDeniedError(str(exc)) from exc
+        except GitApprovalRequiredError as exc:
+            raise ToolApprovalRequiredError(str(exc), approval_action=exc.action) from exc
+        except GitHubEngineError as exc:
+            raise ToolExecutionError(str(exc)) from exc
+
+
+class _CreateIssueInput(BaseModel):
+    owner: str = Field(min_length=1)
+    repo: str = Field(min_length=1)
+    title: str = Field(min_length=1, max_length=200)
+    body: str = ""
+    labels: list[str] = Field(default_factory=list)
+
+
+class GitHubCreateIssueTool(BaseTool):
+    id = "github.create_issue"
+    name = "Create GitHub Issue (Approval-Gated)"
+    category = "github"
+    description = "Create a GitHub issue (requires github_write_enabled and explicit approval)."
+    input_model = _CreateIssueInput
+    output_model = _DictOutput
+    required_permissions = ("repo:read",)
+    allowed_agent_ids = ("chief_architect", "git_manager", "qa_engineer")
+    requires_approval = True
+    approval_action = "github_create_issue"
+
+    def __init__(self, engine: GitHubEngineeringEngine) -> None:
+        self._engine = engine
+
+    async def run(self, validated_input: BaseModel, context: ToolExecutionContext) -> _DictOutput:
+        assert isinstance(validated_input, _CreateIssueInput)
+        try:
+            res = await self._engine.create_issue(
+                validated_input.owner,
+                validated_input.repo,
+                IssueCreateRequest(
+                    title=validated_input.title,
+                    body=validated_input.body,
+                    labels=validated_input.labels,
+                    task_id=context.task_id,
+                    agent_id=context.agent_id,
+                    approved=True,
+                    approved_by=f"task:{context.task_id or 'executor'}",
+                ),
+            )
+            return _DictOutput(data=res)
+        except (GitHubWriteDisabledError, ProtectedBranchError) as exc:
+            raise ToolPermissionDeniedError(str(exc)) from exc
+        except GitApprovalRequiredError as exc:
+            raise ToolApprovalRequiredError(str(exc), approval_action=exc.action) from exc
+        except GitHubEngineError as exc:
+            raise ToolExecutionError(str(exc)) from exc
+
+
 def register_github_engine_tools(
     registry: ToolRegistry, engine: GitHubEngineeringEngine
 ) -> None:
@@ -532,5 +679,8 @@ def register_github_engine_tools(
         GitCommitChangesTool(engine),
         GitPushBranchTool(engine),
         GitHubCreatePullRequestTool(engine),
+        GitHubSubmitPRReviewTool(engine),
+        GitHubMergePullRequestTool(engine),
+        GitHubCreateIssueTool(engine),
     ):
         registry.register(tool, replace=True)

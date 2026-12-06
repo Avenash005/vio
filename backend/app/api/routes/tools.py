@@ -7,11 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.agents.registry import AgentRegistry
 from app.api.dependencies import (
     get_agent_registry,
+    get_app_settings,
     get_mcp_manager,
     get_tool_audit_store,
     get_tool_executor,
     get_tool_registry,
 )
+from app.core.config import AppSettings
 from app.tools.audit import ToolAuditLogStore
 from app.tools.errors import (
     ToolApprovalRequiredError,
@@ -102,7 +104,21 @@ async def execute_tool(
     tool_id: str,
     request: ToolExecuteRequest,
     executor: ToolExecutor = Depends(get_tool_executor),
+    settings: AppSettings = Depends(get_app_settings),
 ) -> ToolExecutionResult:
+    if request.project_repo_root:
+        from pathlib import Path
+
+        cand = Path(request.project_repo_root).resolve()
+        if not (
+            cand.is_relative_to(settings.project_root.resolve())
+            or cand.is_relative_to(settings.workspace_dir.resolve())
+            or cand.is_relative_to(settings.workspace_dir.resolve().parent)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="project_repo_root is outside permitted workspace boundaries",
+            )
     try:
         return await executor.execute(tool_id, request)
     except ToolNotFoundError as exc:

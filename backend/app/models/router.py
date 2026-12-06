@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 
 from app.core.config import AppSettings
-from app.core.system_info import GpuStatus, probe_nvidia_gpu
+from app.core.system_info import GpuStatus, probe_nvidia_gpu, probe_nvidia_gpu_async
 from app.models.errors import NoEligibleModelError
 from app.models.ollama import OllamaClient
 from app.models.registry import ModelRegistry
@@ -62,7 +63,19 @@ class ModelRouter:
             ollama_status=ollama_status,
         )
 
-        available_vram_mb = self._resolve_available_vram_mb(active_local_vram_mb)
+        resident_ollama_models: set[str] = set()
+        if ollama_status.connected and ollama_status_override is None and request.probe_ollama:
+            try:
+                running = await self._ollama_client.list_running_models()
+                for rm in running.models:
+                    if rm.name:
+                        resident_ollama_models.add(rm.name)
+                    if rm.model:
+                        resident_ollama_models.add(rm.model)
+            except Exception:
+                pass
+
+        available_vram_mb = await self._resolve_available_vram_mb(active_local_vram_mb)
         vram_budget_mb = self._settings.hardware.target_vram_mb
 
         evaluations: list[RoutingCandidateScore] = []
@@ -75,6 +88,7 @@ class ModelRouter:
                 vram_budget_mb=vram_budget_mb,
                 available_vram_mb=available_vram_mb,
                 active_local_large_models=active_local_large_models,
+                resident_ollama_models=resident_ollama_models,
             )
             evaluations.append(
                 RoutingCandidateScore(
@@ -135,8 +149,11 @@ class ModelRouter:
             candidates_evaluated=evaluations,
         )
 
-    def _resolve_available_vram_mb(self, active_local_vram_mb: int) -> int | None:
-        gpu_status = self._gpu_probe()
+    async def _resolve_available_vram_mb(self, active_local_vram_mb: int) -> int | None:
+        if self._gpu_probe is probe_nvidia_gpu:
+            gpu_status = await probe_nvidia_gpu_async()
+        else:
+            gpu_status = await asyncio.to_thread(self._gpu_probe)
         if gpu_status.available and gpu_status.devices:
             max_free = max(dev.free_vram_mb for dev in gpu_status.devices)
             return max(0, max_free - active_local_vram_mb)
@@ -150,6 +167,7 @@ class ModelRouter:
         vram_budget_mb: int,
         available_vram_mb: int | None,
         active_local_large_models: int,
+        resident_ollama_models: set[str] | None = None,
     ) -> tuple[bool, float, list[str]]:
         provider = self._model_registry.get_provider(model.provider_id)
         is_local = provider is not None and provider.kind == "local"
@@ -178,7 +196,10 @@ class ModelRouter:
         if missing_caps:
             return False, 0.0, [f"Missing capabilities: {', '.join(missing_caps)}"]
 
-        if is_local and model.estimated_vram_mb is not None:
+        already_loaded = bool(
+            is_local and resident_ollama_models and model.model_name in resident_ollama_models
+        )
+        if is_local and model.estimated_vram_mb is not None and not already_loaded:
             effective_vram = (
                 min(vram_budget_mb, available_vram_mb)
                 if available_vram_mb is not None
@@ -239,7 +260,14 @@ class ModelRouter:
             if is_local:
                 score += 20.0
                 reasons.append("Zero-cost local model favored for low/medium complexity")
-            if request.task_complexity == TaskComplexity.LOW and model.tier == "lightweight":
+            needs_coding = any(
+                cap in ("coding", "code_editing", "testing", "debugging", "tool_calling")
+                for cap in request.required_capabilities
+            )
+            if needs_coding and model.tier == "coding":
+                score += 18.0
+                reasons.append("Coding tier prioritized for code/test/tool capabilities")
+            elif request.task_complexity == TaskComplexity.LOW and model.tier == "lightweight":
                 score += 10.0
                 reasons.append("Lightweight tier matches low complexity")
             elif request.task_complexity == TaskComplexity.MEDIUM and model.tier == "coding":

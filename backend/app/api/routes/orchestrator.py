@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.api.dependencies import (
+    get_command_store,
     get_context_store,
     get_log_store,
     get_message_bus,
     get_task_scheduler,
     get_worktree_manager,
 )
+from app.storage.store import CommandSpaceStore
 from app.orchestrator.context import SharedContextStore
 from app.orchestrator.logs import ExecutionLogStore
 from app.orchestrator.messaging import MessageBus
@@ -145,6 +149,31 @@ async def reassign_task(
 ) -> TaskRecord:
     try:
         return await scheduler.reassign_task(task_id, request)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+class ReviewCompletionRequest(BaseModel):
+    passed: bool = True
+    notes: str | None = None
+
+
+@router.post(
+    "/tasks/{task_id}/complete-review",
+    response_model=TaskRecord,
+    summary="Advance a task from REVIEW or TESTING to COMPLETED or FAILED",
+)
+async def complete_task_review(
+    task_id: str,
+    request: ReviewCompletionRequest,
+    scheduler: TaskScheduler = Depends(get_task_scheduler),
+) -> TaskRecord:
+    try:
+        return await scheduler.complete_review_or_test_task(
+            task_id, passed=request.passed, notes=request.notes
+        )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -306,6 +335,39 @@ async def cleanup_project_workspace(
     return ProjectWorkspaceCleanupResponse(project_id=project_id, cleaned=cleaned)
 
 
+@router.get("/qa/results", summary="List persisted independent QA verification reports")
+async def list_qa_results(
+    task_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> dict[str, object]:
+    results = await command_store.list_qa_results(task_id=task_id, limit=limit)
+    return {"count": len(results), "results": results}
+
+
+@router.get("/approvals", summary="List persisted human approval records")
+async def list_approvals(
+    task_id: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=100, ge=1, le=500),
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> dict[str, object]:
+    records = await command_store.list_approval_records(
+        task_id=task_id, status=status_filter, limit=limit
+    )
+    return {"count": len(records), "approvals": records}
+
+
+@router.get("/errors", summary="List persisted task retry and error diagnostics")
+async def list_error_retries(
+    task_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> dict[str, object]:
+    errors = await command_store.list_error_retries(task_id=task_id, limit=limit)
+    return {"count": len(errors), "errors": errors}
+
+
 @router.get(
     "/stream",
     summary="Stream real-time orchestrator and agent status events via SSE",
@@ -318,9 +380,19 @@ async def stream_orchestrator_events(
     scheduler: TaskScheduler = Depends(get_task_scheduler),
 ) -> StreamingResponse:
     async def event_stream() -> AsyncIterator[str]:
-        async for event in scheduler.subscribe_events():
-            yield f"data: {json.dumps(event)}\n\n"
-            if once:
-                return
+        agen = scheduler.subscribe_events()
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(anext(agen), timeout=15.0)
+                    yield f"data: {json.dumps(event)}\n\n"
+                    if once:
+                        return
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                except StopAsyncIteration:
+                    return
+        finally:
+            await agen.aclose()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")

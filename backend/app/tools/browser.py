@@ -17,8 +17,11 @@ from app.tools.schemas import ToolExecutionContext
 _BROWSER_AGENTS = ("qa_engineer", "frontend_engineer", "ui_ux_designer")
 
 
+_BLOCKED_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal"})
+
+
 def validate_browser_url(url: str) -> str:
-    """Allow only http:// and https:// URLs with a non-empty host."""
+    """Allow only http:// and https:// URLs with a non-empty host, blocking metadata endpoints."""
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -27,6 +30,9 @@ def validate_browser_url(url: str) -> str:
         )
     if not parsed.netloc:
         raise ToolValidationError("URL must include a hostname")
+    hostname = (parsed.hostname or "").lower()
+    if hostname in _BLOCKED_HOSTS:
+        raise ToolValidationError(f"Access to metadata host '{hostname}' is forbidden")
     return cleaned
 
 

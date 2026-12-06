@@ -22,6 +22,7 @@ import type {
   ModelListResponse,
   ModelUsageResponse,
   OllamaConnectivityStatus,
+  OllamaRunningStatus,
   OrchestratorStatusResponse,
   ProjectRecord,
   ProviderHealthListResponse,
@@ -103,12 +104,19 @@ export const violetApi = {
   // Agents
   listAgents: () => apiRequest<AgentListResponse>("/api/v1/agents"),
   getAgentsStatus: () => apiRequest<AgentStatusListResponse>("/api/v1/agents/status"),
-  assignAgentModel: (agentId: string, modelProfileId: string | null) =>
+  assignAgentModel: (
+    agentId: string,
+    modelProfileId: string | null,
+    allowModelFallback = true
+  ) =>
     apiRequest<AgentRuntimeStatus>(
       `/api/v1/agents/${encodeURIComponent(agentId)}/model`,
       {
         method: "PUT",
-        body: JSON.stringify({ model_profile_id: modelProfileId }),
+        body: JSON.stringify({
+          model_profile_id: modelProfileId,
+          allow_model_fallback: allowModelFallback,
+        }),
       }
     ),
 
@@ -217,6 +225,31 @@ export const violetApi = {
     apiRequest<ProviderHealthListResponse>("/api/v1/models/providers/health"),
   discoverModels: () => apiRequest<ModelDiscoveryResponse>("/api/v1/models/discover"),
   getOllamaStatus: () => apiRequest<OllamaConnectivityStatus>("/api/v1/models/ollama/status"),
+  getOllamaRunning: () => apiRequest<OllamaRunningStatus>("/api/v1/models/ollama/running"),
+  loadOllamaModel: (model: string, keepAlive = "5m") =>
+    apiRequest<{ status: string; model: string }>("/api/v1/models/ollama/load", {
+      method: "POST",
+      body: JSON.stringify({ model, keep_alive: keepAlive }),
+    }),
+  unloadOllamaModel: (model: string) =>
+    apiRequest<{ status: string; model: string }>("/api/v1/models/ollama/unload", {
+      method: "POST",
+      body: JSON.stringify({ model, keep_alive: 0 }),
+    }),
+  listQaResults: (taskId?: string) => {
+    const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : "";
+    return apiRequest<{ count: number; results: Record<string, unknown>[] }>(
+      `/api/v1/orchestrator/qa/results${qs}`
+    );
+  },
+  listApprovals: () =>
+    apiRequest<{ count: number; approvals: Record<string, unknown>[] }>(
+      "/api/v1/orchestrator/approvals"
+    ),
+  listGitHubPublications: () =>
+    apiRequest<{ count: number; publications: Record<string, unknown>[] }>(
+      "/api/v1/github/publications"
+    ),
   routeModel: (payload: RoutingRequest) =>
     apiRequest<RoutingDecision>("/api/v1/models/route", {
       method: "POST",

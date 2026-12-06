@@ -46,6 +46,11 @@ class TaskCreateRequest(BaseModel):
     parent_task_id: str | None = None
     project_repo_root: str | None = None
     post_completion_state: Literal["COMPLETED", "REVIEW", "TESTING"] = "COMPLETED"
+    idempotency_key: str | None = None
+    deadline_utc: str | None = None
+    expected_outputs: list[str] = Field(default_factory=list)
+    expected_content: dict[str, str] = Field(default_factory=dict)
+    allow_duplicate: bool = False
 
 
 class TaskApprovalRequest(BaseModel):
@@ -106,6 +111,15 @@ class TaskRecord(BaseModel):
     qa_passed: bool | None = None
     qa_report: dict[str, Any] | None = None
     post_completion_state: Literal["COMPLETED", "REVIEW", "TESTING"] = "COMPLETED"
+    idempotency_key: str | None = None
+    deadline_utc: str | None = None
+    expected_outputs: list[str] = Field(default_factory=list)
+    expected_content: dict[str, str] = Field(default_factory=dict)
+    failure_category: str | None = None
+    queue_wait_ms: float | None = None
+    execution_duration_ms: float | None = None
+    qa_duration_ms: float | None = None
+    acceptance_verified: bool | None = None
 
     state: TaskState = TaskState.ASSIGNED
     assigned_model_id: str | None = None

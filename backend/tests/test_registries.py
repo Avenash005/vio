@@ -16,7 +16,9 @@ from app.models.schemas import (
 
 
 EXPECTED_AGENT_IDS = {
+    "chief_coordinator",
     "chief_architect",
+    "planner",
     "frontend_engineer",
     "backend_engineer",
     "database_engineer",
@@ -24,14 +26,16 @@ EXPECTED_AGENT_IDS = {
     "qa_engineer",
     "security_reviewer",
     "code_reviewer",
+    "devops_engineer",
     "git_manager",
+    "research_agent",
 }
 
 EXPECTED_PROVIDER_IDS = {"ollama", "openai", "anthropic", "gemini", "openrouter"}
 
 
 def test_agent_registry_loads_all_nine_agents(agent_registry: AgentRegistry) -> None:
-    assert agent_registry.count == 9
+    assert agent_registry.count == 13
     agents = agent_registry.list_agents()
     assert {agent.id for agent in agents} == EXPECTED_AGENT_IDS
 

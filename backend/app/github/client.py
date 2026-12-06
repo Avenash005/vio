@@ -32,7 +32,14 @@ class GitHubApiClient:
 
     @staticmethod
     def validate_owner_repo(owner: str, repo: str) -> None:
-        if not _OWNER_REPO_RE.match(owner) or not _OWNER_REPO_RE.match(repo):
+        if (
+            not _OWNER_REPO_RE.match(owner)
+            or not _OWNER_REPO_RE.match(repo)
+            or ".." in owner
+            or ".." in repo
+            or owner.startswith(".")
+            or repo.startswith(".")
+        ):
             raise GitHubApiError("Invalid GitHub owner or repository name")
 
     def _headers(self, token: str | None) -> dict[str, str]:

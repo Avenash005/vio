@@ -46,18 +46,15 @@ def _build_anthropic_payload(request: InferenceRequest, *, stream: bool) -> dict
                 )
             messages.append({"role": "assistant", "content": blocks})
         elif msg.role == "tool":
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": msg.tool_call_id or "tool_call",
-                            "content": msg.content,
-                        }
-                    ],
-                }
-            )
+            tool_block = {
+                "type": "tool_result",
+                "tool_use_id": msg.tool_call_id or "tool_call",
+                "content": msg.content,
+            }
+            if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), list):
+                messages[-1]["content"].append(tool_block)
+            else:
+                messages.append({"role": "user", "content": [tool_block]})
         else:
             messages.append({"role": msg.role, "content": msg.content})
 
@@ -118,7 +115,7 @@ class AnthropicProvider(BaseModelProvider):
         start = time.perf_counter()
         try:
             async def _probe() -> None:
-                async with self._build_client(timeout_seconds=5.0) as client:
+                async with self._acquire_client(timeout_seconds=5.0) as client:
                     response = await client.get("/v1/models", headers=self._headers(api_key))
                     self._raise_for_status(response, secret=api_key)
 
@@ -152,10 +149,16 @@ class AnthropicProvider(BaseModelProvider):
         api_key = self._require_api_key()
 
         async def _list() -> list[DiscoveredModel]:
-            async with self._build_client(timeout_seconds=10.0) as client:
+            async with self._acquire_client(timeout_seconds=10.0) as client:
                 response = await client.get("/v1/models", headers=self._headers(api_key))
                 self._raise_for_status(response, secret=api_key)
-                data = response.json()
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    raise ProviderResponseError(
+                        "Invalid JSON from Anthropic model discovery",
+                        provider_id=self.provider_id,
+                    ) from exc
                 raw_items = data.get("data", []) if isinstance(data, dict) else []
                 return [
                     DiscoveredModel(
@@ -176,7 +179,7 @@ class AnthropicProvider(BaseModelProvider):
 
         async def _call() -> InferenceResponse:
             start = time.perf_counter()
-            async with self._build_client(request.timeout_seconds) as client:
+            async with self._acquire_client(request.timeout_seconds) as client:
                 response = await client.post(
                     "/v1/messages", json=payload, headers=self._headers(api_key)
                 )
@@ -228,9 +231,10 @@ class AnthropicProvider(BaseModelProvider):
         input_tokens: int | None = None
         output_tokens: int | None = None
         stop_reason: str | None = None
+        emitted_done = False
 
         try:
-            async with self._build_client(request.timeout_seconds) as client:
+            async with self._acquire_client(request.timeout_seconds) as client:
                 async with client.stream(
                     "POST", "/v1/messages", json=payload, headers=self._headers(api_key)
                 ) as response:
@@ -251,6 +255,13 @@ class AnthropicProvider(BaseModelProvider):
                             continue
 
                         event_type = event.get("type")
+                        if event_type == "error":
+                            err = event.get("error") or {}
+                            msg_err = err.get("message") if isinstance(err, dict) else str(err)
+                            raise ProviderResponseError(
+                                self._sanitize_text(f"Anthropic stream error: {msg_err}", secret=api_key),
+                                provider_id=self.provider_id,
+                            )
                         if event_type == "message_start":
                             msg = event.get("message")
                             if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
@@ -282,6 +293,7 @@ class AnthropicProvider(BaseModelProvider):
                                 if (input_tokens is not None and output_tokens is not None)
                                 else None
                             )
+                            emitted_done = True
                             yield StreamChunk(
                                 provider_id=self.provider_id,
                                 model=request.model,
@@ -295,6 +307,14 @@ class AnthropicProvider(BaseModelProvider):
                                 ),
                             )
                             return
+                    if not emitted_done:
+                        yield StreamChunk(
+                            provider_id=self.provider_id,
+                            model=request.model,
+                            delta="",
+                            done=True,
+                            finish_reason=stop_reason,
+                        )
         except ProviderError:
             raise
         except httpx.TimeoutException as exc:

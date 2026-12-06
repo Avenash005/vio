@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import stat
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 from app.orchestrator.schemas import WorktreeInfo
+
+_SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_project_id(project_id: str) -> str:
+    cleaned = project_id.strip()
+    if not cleaned or ".." in cleaned or not _SAFE_PROJECT_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid project_id '{project_id}'")
+    return cleaned
 
 
 class FileConflictError(RuntimeError):
@@ -49,12 +60,20 @@ class WorktreeManager:
         self._project_workspaces: dict[str, WorktreeInfo] = {}
         self._locked_paths_by_task: dict[str, list[str]] = {}
 
-    async def has_conflict(self, target_paths: list[str]) -> str | None:
-        """Check whether any target path overlaps with currently locked paths."""
-        if not target_paths:
-            return None
-        normalized = [normalize_target_path(p) for p in target_paths]
+    async def has_conflict(
+        self, target_paths: list[str], *, project_id: str | None = None, create_worktree: bool = False
+    ) -> str | None:
+        """Check whether any target path or shared persistent project workspace conflicts."""
         async with self._lock:
+            if project_id is not None and create_worktree and not target_paths:
+                for active in self._active_worktrees.values():
+                    if active.project_id == project_id:
+                        return (
+                            f"Project workspace '{project_id}' is currently in use by task '{active.task_id}'"
+                        )
+            if not target_paths:
+                return None
+            normalized = [normalize_target_path(p) for p in target_paths]
             return self._find_conflict_unlocked(normalized)
 
     def _find_conflict_unlocked(self, normalized: list[str]) -> str | None:
@@ -93,7 +112,14 @@ class WorktreeManager:
                 return None
 
             if project_id is not None:
-                existing_proj = self._project_workspaces.get(project_id)
+                safe_pid = validate_project_id(project_id)
+                for active in self._active_worktrees.values():
+                    if active.project_id == safe_pid and not normalized:
+                        self._locked_paths_by_task.pop(task_id, None)
+                        raise FileConflictError(
+                            f"Project workspace '{safe_pid}' is currently locked by active task '{active.task_id}'"
+                        )
+                existing_proj = self._project_workspaces.get(safe_pid)
                 if existing_proj is not None and Path(existing_proj.path).exists():
                     info = existing_proj.model_copy(
                         update={
@@ -106,10 +132,12 @@ class WorktreeManager:
                     return info
 
                 self._workspace_dir.mkdir(parents=True, exist_ok=True)
-                projects_dir = self._workspace_dir / "projects"
+                projects_dir = (self._workspace_dir / "projects").resolve()
                 projects_dir.mkdir(parents=True, exist_ok=True)
-                worktree_path = projects_dir / project_id
-                branch_name = f"violet/proj-{project_id}"
+                worktree_path = (projects_dir / safe_pid).resolve()
+                if not worktree_path.is_relative_to(projects_dir):
+                    raise ValueError(f"Project workspace path escapes projects dir: '{safe_pid}'")
+                branch_name = f"violet/proj-{safe_pid}"
 
                 try:
                     created_git = await asyncio.to_thread(
@@ -126,7 +154,7 @@ class WorktreeManager:
                 info = WorktreeInfo(
                     task_id=task_id,
                     agent_id=agent_id,
-                    project_id=project_id,
+                    project_id=safe_pid,
                     persistent=True,
                     path=str(worktree_path),
                     branch=branch_name if created_git else None,
@@ -134,7 +162,7 @@ class WorktreeManager:
                     locked_paths=normalized,
                     created_at_utc=datetime.now(timezone.utc).isoformat(),
                 )
-                self._project_workspaces[project_id] = info
+                self._project_workspaces[safe_pid] = info
                 self._active_worktrees[task_id] = info
                 return info
 
@@ -204,6 +232,27 @@ class WorktreeManager:
             )
             if result.returncode == 0:
                 return True
+            if "already exists" in (result.stderr or "").lower():
+                alt_branch = f"{branch_name}-{uuid4().hex[:6]}"
+                retry_res = subprocess.run(
+                    [
+                        git_exe,
+                        "-C",
+                        str(target_repo),
+                        "worktree",
+                        "add",
+                        "-b",
+                        alt_branch,
+                        str(worktree_path),
+                        "HEAD",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                if retry_res.returncode == 0:
+                    return True
 
         worktree_path.mkdir(parents=True, exist_ok=True)
         return False
@@ -254,30 +303,57 @@ class WorktreeManager:
         self, project_id: str, *, project_repo_root: Path | None = None
     ) -> bool:
         """Explicitly remove a persistent project workspace upon project completion or cancellation."""
+        safe_pid = validate_project_id(project_id)
         async with self._lock:
-            info = self._project_workspaces.pop(project_id, None)
+            info = self._project_workspaces.pop(safe_pid, None)
             for tid, wt in list(self._active_worktrees.items()):
-                if wt.project_id == project_id:
+                if wt.project_id == safe_pid:
                     self._active_worktrees.pop(tid, None)
                     self._locked_paths_by_task.pop(tid, None)
 
         if info is None:
-            candidate = (self._workspace_dir / "projects" / project_id).resolve()
-            if not candidate.exists():
+            projects_dir = (self._workspace_dir / "projects").resolve()
+            candidate = (projects_dir / safe_pid).resolve()
+            if not candidate.is_relative_to(projects_dir) or not candidate.exists():
                 return False
             info = WorktreeInfo(
-                task_id=f"cleanup-{project_id}",
+                task_id=f"cleanup-{safe_pid}",
                 agent_id="orchestrator",
-                project_id=project_id,
+                project_id=safe_pid,
                 persistent=True,
                 path=str(candidate),
-                branch=f"violet/proj-{project_id}",
+                branch=f"violet/proj-{safe_pid}",
                 mode="git_worktree" if (candidate / ".git").exists() else "isolated_dir",
                 created_at_utc=datetime.now(timezone.utc).isoformat(),
             )
 
         await asyncio.to_thread(self._cleanup_worktree_fs, info, repo_root=project_repo_root)
         return True
+
+    async def cleanup_orphaned_worktrees(self, active_task_ids: set[str]) -> int:
+        """Remove orphaned non-persistent wt-* directories left behind by prior crashes."""
+        if not self._workspace_dir.exists():
+            return 0
+        removed = 0
+        for child in list(self._workspace_dir.iterdir()):
+            if not child.is_dir() or not child.name.startswith("wt-"):
+                continue
+            tid = child.name[3:]
+            if tid in active_task_ids:
+                continue
+            info = WorktreeInfo(
+                task_id=tid,
+                agent_id="orchestrator",
+                project_id=None,
+                persistent=False,
+                path=str(child),
+                branch=f"violet/{tid}",
+                mode="git_worktree" if (child / ".git").exists() else "isolated_dir",
+                created_at_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            await asyncio.to_thread(self._cleanup_worktree_fs, info)
+            removed += 1
+        return removed
 
     def _cleanup_worktree_fs(
         self, info: WorktreeInfo, *, repo_root: Path | None = None

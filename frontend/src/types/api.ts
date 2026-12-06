@@ -104,18 +104,23 @@ export interface AgentStatusListResponse {
 }
 
 export type TaskState =
+  | "RECEIVED"
   | "PENDING"
   | "PLANNED"
+  | "QUEUED"
   | "ASSIGNED"
   | "RUNNING"
   | "REVIEW"
   | "TESTING"
+  | "APPROVAL"
+  | "WAITING_FOR_APPROVAL"
+  | "PUBLISHING"
   | "COMPLETED"
   | "FAILED"
   | "CANCELLED"
   | "BLOCKED"
   | "PAUSED"
-  | "WAITING_FOR_APPROVAL";
+  | "RETRYING";
 
 export type TaskComplexity = "low" | "medium" | "high" | "critical";
 
@@ -148,6 +153,16 @@ export interface TaskRecord {
   post_completion_state: string;
   conversation_id?: string | null;
   project_id?: string | null;
+  allow_model_fallback?: boolean | null;
+  model_fallback_used?: boolean;
+  model_selection_note?: string | null;
+  qa_passed?: boolean | null;
+  qa_report?: Record<string, unknown> | null;
+  failure_category?: string | null;
+  queue_wait_ms?: number | null;
+  execution_duration_ms?: number | null;
+  qa_duration_ms?: number | null;
+  acceptance_verified?: boolean | null;
   state: TaskState;
   assigned_model_id: string | null;
   assigned_provider_id: string | null;
@@ -238,6 +253,8 @@ export interface AgentMessageListResponse {
 export interface WorktreeInfo {
   task_id: string;
   agent_id: string;
+  project_id?: string | null;
+  persistent?: boolean;
   path: string;
   branch: string | null;
   mode: "git_worktree" | "isolated_dir";
@@ -361,6 +378,10 @@ export interface RoutingDecision {
   score: number;
   reasons: string[];
   fallback_model_ids: string[];
+  preferred_model_id?: string | null;
+  preferred_model_available?: boolean;
+  preferred_model_reason?: string | null;
+  fallback_used?: boolean;
   vram_budget_mb: number;
   available_vram_mb: number | null;
   candidates_evaluated: {
@@ -377,10 +398,27 @@ export interface ModelUsageEntry {
   model: string;
   requests: number;
   failures: number;
+  failure_rate?: number;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
   avg_latency_ms: number;
+  avg_ttft_ms?: number | null;
+  avg_tokens_per_second?: number | null;
+  avg_load_duration_ms?: number | null;
+}
+
+export interface OllamaRunningStatus {
+  connected: boolean;
+  models: {
+    name: string;
+    model: string | null;
+    size_bytes: number | null;
+    size_vram_bytes: number | null;
+    expires_at: string | null;
+  }[];
+  total_vram_mb: number;
+  error: string | null;
 }
 
 export interface ModelUsageResponse {
@@ -391,7 +429,7 @@ export interface ModelUsageResponse {
 export interface ToolMetadata {
   id: string;
   name: string;
-  category: "filesystem" | "terminal" | "browser" | "git" | "github" | "mcp";
+  category: "filesystem" | "terminal" | "browser" | "git" | "github" | "mcp" | "qa";
   description: string;
   input_schema: Record<string, unknown>;
   output_schema: Record<string, unknown>;
@@ -576,6 +614,7 @@ export type CommandMessageKind =
   | "progress"
   | "files_modified"
   | "tool_execution"
+  | "test_result"
   | "question"
   | "blocker"
   | "completion"

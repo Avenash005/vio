@@ -89,15 +89,20 @@ def build_openai_chat_payload(
     return payload
 
 
+def _safe_nonneg_int(val: Any) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+
 def parse_openai_usage(raw_usage: Any) -> TokenUsage:
     """Extract normalized TokenUsage from an OpenAI-style usage dict."""
     if not isinstance(raw_usage, dict):
         return TokenUsage()
-    return TokenUsage(
-        prompt_tokens=raw_usage.get("prompt_tokens"),
-        completion_tokens=raw_usage.get("completion_tokens"),
-        total_tokens=raw_usage.get("total_tokens"),
-    )
+    p = _safe_nonneg_int(raw_usage.get("prompt_tokens"))
+    c = _safe_nonneg_int(raw_usage.get("completion_tokens"))
+    t = _safe_nonneg_int(raw_usage.get("total_tokens"))
+    if t is None and p is not None and c is not None:
+        t = p + c
+    return TokenUsage(prompt_tokens=p, completion_tokens=c, total_tokens=t)
 
 
 def parse_openai_chat_response(
@@ -181,7 +186,7 @@ async def execute_openai_health_check(
     start = time.perf_counter()
     try:
         async def _probe() -> None:
-            async with provider._build_client(timeout_seconds=5.0) as client:
+            async with provider._acquire_client(timeout_seconds=5.0) as client:
                 response = await client.get("/models", headers=headers)
                 provider._raise_for_status(response, secret=secret)
 
@@ -216,10 +221,17 @@ async def execute_openai_discover(
 ) -> list[DiscoveredModel]:
     """Fetch available models from an OpenAI-compatible GET /models endpoint."""
     async def _list() -> list[DiscoveredModel]:
-        async with provider._build_client(timeout_seconds=10.0) as client:
+        async with provider._acquire_client(timeout_seconds=10.0) as client:
             response = await client.get("/models", headers=headers)
             provider._raise_for_status(response, secret=secret)
-            return parse_openai_models_list(provider.provider_id, response.json())
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise ProviderResponseError(
+                    "Invalid JSON from provider model discovery",
+                    provider_id=provider.provider_id,
+                ) from exc
+            return parse_openai_models_list(provider.provider_id, data)
 
     return await provider._execute_with_retry(_list, secret=secret)
 
@@ -235,7 +247,7 @@ async def execute_openai_generate(
 
     async def _call() -> InferenceResponse:
         start = time.perf_counter()
-        async with provider._build_client(request.timeout_seconds) as client:
+        async with provider._acquire_client(request.timeout_seconds) as client:
             response = await client.post("/chat/completions", json=payload, headers=headers)
             provider._raise_for_status(response, secret=secret)
             try:
@@ -263,8 +275,13 @@ async def execute_openai_stream(
 ) -> AsyncIterator[StreamChunk]:
     """Execute a streaming OpenAI-compatible SSE chat completion call."""
     payload = build_openai_chat_payload(request, stream=True)
+    start = time.perf_counter()
+    first_token_ms: float | None = None
+    emitted_done = False
+    last_usage: TokenUsage | None = None
+    tool_buffers: dict[int, dict[str, str]] = {}
     try:
-        async with provider._build_client(request.timeout_seconds) as client:
+        async with provider._acquire_client(request.timeout_seconds) as client:
             async with client.stream(
                 "POST", "/chat/completions", json=payload, headers=headers
             ) as response:
@@ -278,11 +295,26 @@ async def execute_openai_stream(
                         continue
                     data_part = line[5:].strip()
                     if data_part == "[DONE]":
+                        final_calls: list[ToolCallRequest] = []
+                        for idx in sorted(tool_buffers):
+                            buf = tool_buffers[idx]
+                            if buf.get("name"):
+                                final_calls.append(
+                                    ToolCallRequest(
+                                        id=buf.get("id") or f"call_{idx + 1}",
+                                        name=buf["name"],
+                                        arguments=_decode_tool_arguments(buf.get("arguments", "")),
+                                    )
+                                )
+                        emitted_done = True
                         yield StreamChunk(
                             provider_id=provider.provider_id,
                             model=request.model,
                             delta="",
                             done=True,
+                            usage=last_usage,
+                            tool_calls=final_calls,
+                            ttft_ms=first_token_ms,
                         )
                         return
                     try:
@@ -293,14 +325,35 @@ async def execute_openai_stream(
                         continue
 
                     usage = parse_openai_usage(event.get("usage")) if event.get("usage") else None
+                    if usage is not None:
+                        last_usage = usage
                     choices = event.get("choices") or []
                     delta_text = ""
                     finish_reason: str | None = None
                     if choices and isinstance(choices[0], dict):
                         delta_obj = choices[0].get("delta") or {}
-                        if isinstance(delta_obj, dict) and isinstance(delta_obj.get("content"), str):
-                            delta_text = delta_obj["content"]
+                        if isinstance(delta_obj, dict):
+                            if isinstance(delta_obj.get("content"), str):
+                                delta_text = delta_obj["content"]
+                            raw_tc_deltas = delta_obj.get("tool_calls")
+                            if isinstance(raw_tc_deltas, list):
+                                for tc_delta in raw_tc_deltas:
+                                    if not isinstance(tc_delta, dict):
+                                        continue
+                                    tc_idx = tc_delta.get("index") if isinstance(tc_delta.get("index"), int) else 0
+                                    buf = tool_buffers.setdefault(tc_idx, {"id": "", "name": "", "arguments": ""})
+                                    if isinstance(tc_delta.get("id"), str):
+                                        buf["id"] = tc_delta["id"]
+                                    fn = tc_delta.get("function")
+                                    if isinstance(fn, dict):
+                                        if isinstance(fn.get("name"), str):
+                                            buf["name"] += fn["name"]
+                                        if isinstance(fn.get("arguments"), str):
+                                            buf["arguments"] += fn["arguments"]
                         finish_reason = choices[0].get("finish_reason")
+
+                    if delta_text and first_token_ms is None:
+                        first_token_ms = provider._elapsed_ms(start)
 
                     if delta_text or finish_reason is not None or usage is not None:
                         yield StreamChunk(
@@ -311,6 +364,15 @@ async def execute_openai_stream(
                             finish_reason=finish_reason,
                             usage=usage,
                         )
+                if not emitted_done:
+                    yield StreamChunk(
+                        provider_id=provider.provider_id,
+                        model=request.model,
+                        delta="",
+                        done=True,
+                        usage=last_usage,
+                        ttft_ms=first_token_ms,
+                    )
     except ProviderError:
         raise
     except httpx.TimeoutException as exc:

@@ -11,8 +11,8 @@ from app.tools.base import BaseTool
 from app.tools.errors import ToolExecutionError, ToolPermissionDeniedError, ToolValidationError
 from app.tools.schemas import ToolExecutionContext
 
-_PROTECTED_PATH_PARTS = frozenset({".git", ".env"})
-_PROTECTED_SUFFIXES = (".pem", ".key")
+_PROTECTED_PATH_PARTS = frozenset({".git", ".env", "id_rsa", "id_ed25519", ".netrc"})
+_PROTECTED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")
 
 
 def resolve_workspace_path(root: Path, raw_path: str) -> tuple[Path, str]:
@@ -63,6 +63,23 @@ _FRONTEND_ROOT_FILES = frozenset(
     }
 )
 _FRONTEND_WORKSPACE_EXTRA_FILES = frozenset({".gitignore", "README.md"})
+_BACKEND_WORKSPACE_EXTRA_FILES = frozenset(
+    {
+        ".gitignore",
+        ".env.example",
+        "README.md",
+        "requirements.txt",
+        "pyproject.toml",
+        "pytest.ini",
+        "main.py",
+        "app.py",
+        "config.py",
+        "models.py",
+        "schemas.py",
+        "routes.py",
+        "__init__.py",
+    }
+)
 
 
 def enforce_agent_write_scope(
@@ -88,11 +105,21 @@ def enforce_agent_write_scope(
         ):
             return
     if "workspace:write_backend" in perms and (
-        rel_posix == "backend" or rel_posix.startswith("backend/")
+        rel_posix == "backend"
+        or rel_posix.startswith("backend/")
+        or (
+            in_project_workspace
+            and (
+                rel_posix == "app"
+                or rel_posix.startswith("app/")
+                or rel_posix in _BACKEND_WORKSPACE_EXTRA_FILES
+            )
+        )
     ):
         return
     if "workspace:write_tests" in perms and (
-        "tests/" in f"/{rel_posix}"
+        rel_posix.startswith("tests/")
+        or "/tests/" in f"/{rel_posix}"
         or rel_posix.startswith("test_")
         or "/test_" in f"/{rel_posix}"
         or ".test." in Path(rel_posix).name
@@ -100,12 +127,17 @@ def enforce_agent_write_scope(
     ):
         return
     if "workspace:write_migrations" in perms and (
-        "migrations/" in f"/{rel_posix}"
+        rel_posix.startswith("migrations/")
+        or "/migrations/" in f"/{rel_posix}"
         or rel_posix.startswith("db/")
-        or rel_posix.endswith(".sql")
+        or (rel_posix.startswith(("db/", "migrations/", "sql/")) and rel_posix.endswith(".sql"))
     ):
         return
-    if "docs:write_specs" in perms and (rel_posix == "docs" or rel_posix.startswith("docs/")):
+    if "docs:write_specs" in perms and (
+        rel_posix == "docs"
+        or rel_posix.startswith("docs/")
+        or (in_project_workspace and rel_posix == "README.md")
+    ):
         return
 
     raise ToolPermissionDeniedError(
@@ -227,7 +259,9 @@ class WriteFileTool(BaseTool):
     ) -> WriteFileOutput:
         assert isinstance(validated_input, WriteFileInput)
         target, rel = resolve_workspace_path(Path(context.workspace_root), validated_input.path)
-        in_ws = Path(context.workspace_root).resolve() != Path(context.repo_root).resolve()
+        in_ws = bool(context.project_id) or (
+            Path(context.workspace_root).resolve() != Path(context.repo_root).resolve()
+        )
         enforce_agent_write_scope(context.agent_permissions, rel, in_project_workspace=in_ws)
         if validated_input.create_parents:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -263,7 +297,9 @@ class DeleteFileTool(BaseTool):
     ) -> DeleteFileOutput:
         assert isinstance(validated_input, DeleteFileInput)
         target, rel = resolve_workspace_path(Path(context.workspace_root), validated_input.path)
-        in_ws = Path(context.workspace_root).resolve() != Path(context.repo_root).resolve()
+        in_ws = bool(context.project_id) or (
+            Path(context.workspace_root).resolve() != Path(context.repo_root).resolve()
+        )
         enforce_agent_write_scope(context.agent_permissions, rel, in_project_workspace=in_ws)
         if not target.exists() or not target.is_file():
             raise ToolExecutionError(f"File not found: '{rel}'")

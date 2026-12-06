@@ -15,9 +15,18 @@ import { formatRelativeTime } from "../utils/format";
 
 const TASK_STATES: (TaskState | "ALL")[] = [
   "ALL",
+  "RECEIVED",
+  "PLANNED",
+  "QUEUED",
   "ASSIGNED",
   "RUNNING",
+  "TESTING",
+  "REVIEW",
+  "APPROVAL",
   "WAITING_FOR_APPROVAL",
+  "PUBLISHING",
+  "RETRYING",
+  "PAUSED",
   "COMPLETED",
   "FAILED",
   "BLOCKED",
@@ -363,7 +372,7 @@ export function TasksPage() {
                           </Button>
                         </>
                       )}
-                      {["ASSIGNED", "RUNNING", "BLOCKED", "WAITING_FOR_APPROVAL"].includes(
+                      {["RECEIVED", "PLANNED", "QUEUED", "ASSIGNED", "RUNNING", "TESTING", "REVIEW", "PAUSED", "RETRYING", "BLOCKED", "APPROVAL", "WAITING_FOR_APPROVAL"].includes(
                         task.state
                       ) && (
                         <Button
@@ -388,7 +397,17 @@ export function TasksPage() {
                   {task.approval_reason && (
                     <p className="mt-1.5 text-xs text-amber-300">{task.approval_reason}</p>
                   )}
-                  {task.error && <p className="mt-1.5 text-xs text-rose-300">{task.error}</p>}
+                  {task.error && (
+                    <p className="mt-1.5 text-xs text-rose-300">
+                      {task.failure_category ? `[${task.failure_category}] ` : ""}
+                      {task.error}
+                    </p>
+                  )}
+                  {(task.queue_wait_ms != null || task.execution_duration_ms != null || task.qa_duration_ms != null) && (
+                    <p className="mt-1 font-mono text-[11px] text-slate-400">
+                      Queue: {task.queue_wait_ms ?? "—"}ms • Exec: {task.execution_duration_ms ?? "—"}ms • QA: {task.qa_duration_ms ?? "—"}ms
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
@@ -410,6 +429,19 @@ export function TasksPage() {
             <div className="mb-3 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs text-slate-200">
               <p className="mb-1 font-medium text-emerald-300">Execution Result</p>
               <p className="whitespace-pre-wrap">{activeTask.result}</p>
+            </div>
+          )}
+          {activeTask?.qa_report && (
+            <div className="mb-3 rounded-lg border border-violetstar-500/30 bg-violetstar-600/10 p-3 text-xs text-slate-200">
+              <div className="mb-1 flex items-center justify-between">
+                <span className="font-medium text-violetstar-200">Independent QA Report</span>
+                <Badge tone={activeTask.qa_passed ? "success" : "danger"}>
+                  {activeTask.qa_passed ? "PASSED" : "FAILED"}
+                </Badge>
+              </div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-slate-300">
+                {JSON.stringify(activeTask.qa_report, null, 2)}
+              </pre>
             </div>
           )}
           {taskLogsQuery.data?.logs && taskLogsQuery.data.logs.length > 0 ? (

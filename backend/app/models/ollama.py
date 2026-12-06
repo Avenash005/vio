@@ -7,7 +7,12 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.models.schemas import OllamaConnectivityStatus, OllamaInstalledModel
+from app.models.schemas import (
+    OllamaConnectivityStatus,
+    OllamaInstalledModel,
+    OllamaRunningModel,
+    OllamaRunningStatus,
+)
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -84,6 +89,66 @@ class OllamaClient:
                 base_url=self.base_url,
                 error=f"Unexpected Ollama response from {self.base_url}: {exc}",
             )
+
+    async def list_running_models(self) -> OllamaRunningStatus:
+        """Inspect currently VRAM-resident models via GET /api/ps."""
+        client_kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "timeout": min(self.timeout_seconds, 5.0),
+            "trust_env": not _is_loopback_url(self.base_url),
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.get("/api/ps")
+                resp.raise_for_status()
+                payload = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            return OllamaRunningStatus(connected=False, error=str(exc))
+
+        raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+        running: list[OllamaRunningModel] = []
+        total_vram_bytes = 0
+        for item in raw_models if isinstance(raw_models, list) else []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            sv = item.get("size_vram")
+            sb = item.get("size")
+            if isinstance(sv, int) and sv >= 0:
+                total_vram_bytes += sv
+            running.append(
+                OllamaRunningModel(
+                    name=item["name"],
+                    model=item.get("model") if isinstance(item.get("model"), str) else None,
+                    size_bytes=sb if isinstance(sb, int) and sb >= 0 else None,
+                    size_vram_bytes=sv if isinstance(sv, int) and sv >= 0 else None,
+                    expires_at=item.get("expires_at") if isinstance(item.get("expires_at"), str) else None,
+                )
+            )
+        return OllamaRunningStatus(
+            connected=True,
+            models=running,
+            total_vram_mb=int(total_vram_bytes // (1024 * 1024)),
+        )
+
+    async def set_model_keep_alive(self, model: str, keep_alive: str | int = "5m") -> dict[str, Any]:
+        """Preload a model (keep_alive='5m') or unload it immediately (keep_alive=0)."""
+        client_kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "timeout": max(self.timeout_seconds, 60.0),
+            "trust_env": not _is_loopback_url(self.base_url),
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(
+                "/api/generate",
+                json={"model": model, "prompt": "", "stream": False, "keep_alive": keep_alive},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
 
     @staticmethod
     def _parse_tags_payload(payload: Any) -> list[OllamaInstalledModel]:
