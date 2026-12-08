@@ -29,6 +29,9 @@ _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 async def _run_git_ro(repo_root: Path, *args: str) -> str:
+    from app.tools.audit import _redact_string
+    from app.tools.terminal import _safe_subprocess_env
+
     git_exe = shutil.which("git")
     if git_exe is None:
         raise ToolExecutionError("git executable is not available on PATH")
@@ -37,13 +40,23 @@ async def _run_git_ro(repo_root: Path, *args: str) -> str:
         "-C",
         str(repo_root),
         *args,
+        env=_safe_subprocess_env(),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.communicate()
+        raise ToolExecutionError("git command timed out") from exc
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.communicate()
+        raise
     if proc.returncode != 0:
-        raise ToolExecutionError(err.decode("utf-8", errors="replace").strip() or "git error")
-    return out.decode("utf-8", errors="replace").strip()
+        raise ToolExecutionError(_redact_string(err.decode("utf-8", errors="replace").strip()) or "git error")
+    return _redact_string(out.decode("utf-8", errors="replace").strip())
 
 
 class GitStatusInput(BaseModel):

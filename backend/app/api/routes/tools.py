@@ -8,13 +8,15 @@ from app.agents.registry import AgentRegistry
 from app.api.dependencies import (
     get_agent_registry,
     get_app_settings,
+    get_command_store,
     get_mcp_manager,
     get_tool_audit_store,
     get_tool_executor,
     get_tool_registry,
 )
 from app.core.config import AppSettings
-from app.tools.audit import ToolAuditLogStore
+from app.storage.store import CommandSpaceStore
+from app.tools.audit import ToolAuditLogStore, _redact_string
 from app.tools.errors import (
     ToolApprovalRequiredError,
     ToolError,
@@ -105,39 +107,97 @@ async def execute_tool(
     request: ToolExecuteRequest,
     executor: ToolExecutor = Depends(get_tool_executor),
     settings: AppSettings = Depends(get_app_settings),
+    command_store: CommandSpaceStore = Depends(get_command_store),
 ) -> ToolExecutionResult:
-    if request.project_repo_root:
-        from pathlib import Path
+    from pathlib import Path
 
-        cand = Path(request.project_repo_root).resolve()
+    for label, raw_dir in (
+        ("project_repo_root", request.project_repo_root),
+        ("working_dir", request.working_dir),
+    ):
+        if not raw_dir:
+            continue
+        cleaned_dir = raw_dir.strip()
+        if "\x00" in cleaned_dir or cleaned_dir.startswith(("\\\\", "//")):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid {label}: null bytes or UNC paths are not permitted",
+            )
+        if len(cleaned_dir) >= 2 and cleaned_dir[1] == ":" and not Path(cleaned_dir).is_absolute():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Drive-relative {label} is not permitted",
+            )
+        cand = Path(cleaned_dir).resolve()
         if not (
             cand.is_relative_to(settings.project_root.resolve())
             or cand.is_relative_to(settings.workspace_dir.resolve())
-            or cand.is_relative_to(settings.workspace_dir.resolve().parent)
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="project_repo_root is outside permitted workspace boundaries",
+                detail=f"{label} is outside permitted workspace boundaries",
             )
+
+    # Never trust client-supplied self-approvals on the HTTP execution endpoint;
+    # resolve only server-side approved actions from approval_records when task_id/approval_id is provided.
+    verified_actions: list[str] = []
+    matched_approval_ids: list[str] = []
+    if request.approval_id:
+        rec = await command_store.get_approval_record(request.approval_id)
+        if rec is not None and rec.get("status") == "approved":
+            task_ok = (request.task_id is None) or (rec.get("task_id") == request.task_id)
+            req_by = rec.get("requested_by")
+            agent_ok = (not req_by) or (req_by == request.agent_id)
+            if task_ok and agent_ok:
+                matched_approval_ids.append(str(rec["id"]))
+                for act in str(rec.get("action") or "").split(","):
+                    act_s = act.strip()
+                    if act_s and act_s not in verified_actions:
+                        verified_actions.append(act_s)
+    elif request.task_id:
+        records = await command_store.list_approval_records(
+            task_id=request.task_id,
+            status="approved",
+            limit=50,
+        )
+        for rec in records:
+            req_by = rec.get("requested_by")
+            if req_by and req_by != request.agent_id:
+                continue
+            matched_approval_ids.append(str(rec["id"]))
+            raw_act = str(rec.get("action") or "")
+            for act in raw_act.split(","):
+                act_s = act.strip()
+                if act_s and act_s not in verified_actions:
+                    verified_actions.append(act_s)
+
+    sanitized_request = request.model_copy(update={"approved_actions": verified_actions})
     try:
-        return await executor.execute(tool_id, request)
+        result = await executor.execute(tool_id, sanitized_request)
+        if matched_approval_ids and (
+            (tool := executor._tool_registry.get(tool_id)) is not None
+            and (tool.requires_approval or tool.destructive or tool.approval_action)
+        ):
+            for aid in matched_approval_ids:
+                await command_store.consume_approval_record(aid)
+        return result
     except ToolNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_redact_string(str(exc))) from exc
     except ToolPermissionDeniedError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_redact_string(str(exc))) from exc
     except ToolApprovalRequiredError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"message": str(exc), "approval_action": exc.approval_action},
+            detail={"message": _redact_string(str(exc)), "approval_action": exc.approval_action},
         ) from exc
     except ToolValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=_redact_string(str(exc))
         ) from exc
     except ToolTimeoutError as exc:
-        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=_redact_string(str(exc))) from exc
     except ToolError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_redact_string(str(exc))) from exc
 
 
 @mcp_router.get("/servers", response_model=MCPServerListResponse, summary="List MCP servers")

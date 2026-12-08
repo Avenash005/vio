@@ -3,28 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
 from app.orchestrator.schemas import ExecutionLogEntry
-
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(sk-[A-Za-z0-9_\-]{12,})"),
-    re.compile(r"(gh[pousr]_[A-Za-z0-9_]{16,})"),
-    re.compile(r"(github_pat_[A-Za-z0-9_]{16,})"),
-    re.compile(r"(AIza[0-9A-Za-z\-_]{20,})"),
-    re.compile(r"(https?://[^:\s/]+:[^@\s/]+@)", re.IGNORECASE),
-    re.compile(r"(Bearer\s+[A-Za-z0-9\-._~+/]+=*)", re.IGNORECASE),
-)
+from app.tools.audit import _redact_string
 
 
 def _redact(text: str) -> str:
-    redacted = text
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    return _redact_string(text)
 
 
 class ExecutionLogStore:
@@ -57,7 +45,7 @@ class ExecutionLogStore:
             agent_id=agent_id,
             slot_id=slot_id,
             level=level,
-            event=event,
+            event=_redact(event),
             detail=_redact(detail),
         )
         async with self._lock:

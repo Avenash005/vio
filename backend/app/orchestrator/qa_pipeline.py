@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,9 @@ class QAPipeline:
 
     @staticmethod
     async def _run_cmd(argv: list[str], cwd: Path, timeout_seconds: float = 30.0) -> tuple[int, str, str]:
+        from app.tools.audit import _redact_string
+        from app.tools.terminal import _safe_subprocess_env
+
         exe = shutil.which(argv[0])
         if exe is None:
             return 127, "", f"Executable '{argv[0]}' not found"
@@ -54,6 +58,7 @@ class QAPipeline:
             exe,
             *argv[1:],
             cwd=str(cwd),
+            env=_safe_subprocess_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -63,10 +68,14 @@ class QAPipeline:
             proc.kill()
             await proc.communicate()
             return 124, "", f"Command timed out after {timeout_seconds}s"
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.communicate()
+            raise
         return (
             int(proc.returncode or 0),
-            out_b.decode("utf-8", errors="replace")[:4000],
-            err_b.decode("utf-8", errors="replace")[:4000],
+            _redact_string(out_b.decode("utf-8", errors="replace")[:4000]),
+            _redact_string(err_b.decode("utf-8", errors="replace")[:4000]),
         )
 
     async def verify_workspace(
@@ -134,7 +143,8 @@ class QAPipeline:
                 target = (ws / rel_path).resolve()
                 if not target.is_relative_to(ws) or not target.exists() or not target.is_file():
                     continue
-                if target.name == ".env" or target.name.startswith(".env."):
+                low_name = target.name.rstrip(". ").split(":", 1)[0].lower()
+                if low_name == ".env" or low_name.startswith(".env."):
                     failed_checks.append(f"Sensitive environment file created in workspace: '{rel_path}'")
                     suggested_corrections.append(f"Remove '{rel_path}' and keep secrets in environment variables only.")
                     continue
@@ -147,11 +157,13 @@ class QAPipeline:
 
             # 4. Syntax / test checks in workspace when applicable and not already failing core checks
             if run_project_checks:
-                py_files = [
-                    ws / f
-                    for f in files_to_scan
-                    if f.endswith(".py") and (ws / f).exists() and (ws / f).is_file()
-                ]
+                py_files: list[Path] = []
+                for f in files_to_scan:
+                    if not f.endswith(".py"):
+                        continue
+                    candidate_py = (ws / f).resolve()
+                    if candidate_py.is_relative_to(ws) and candidate_py.exists() and candidate_py.is_file():
+                        py_files.append(candidate_py)
                 if py_files:
                     py_exe = shutil.which("python") or shutil.which("py")
                     if py_exe:
@@ -165,15 +177,18 @@ class QAPipeline:
                             suggested_corrections.append("Fix Python syntax errors reported by py_compile.")
 
                 has_py_tests = any(ws.glob("test_*.py")) or (ws / "tests").is_dir()
-                if has_py_tests and shutil.which("pytest"):
-                    commands_run.append("pytest -q")
-                    code, out, err = await self._run_cmd(["pytest", "-q"], ws, timeout_seconds=45.0)
-                    evidence["pytest_output"] = (out or err)[:1500]
-                    if code == 0:
-                        passed_checks.append("pytest_suite")
-                    else:
-                        failed_checks.append(f"pytest failed (exit {code}): {(err or out)[:300]}")
-                        suggested_corrections.append("Inspect failing pytest assertions and fix implementation.")
+                if has_py_tests:
+                    py_exe = sys.executable or shutil.which("python") or shutil.which("py")
+                    pytest_cmd = [py_exe, "-m", "pytest", "-q"] if py_exe else (["pytest", "-q"] if shutil.which("pytest") else None)
+                    if pytest_cmd:
+                        commands_run.append("pytest -q")
+                        code, out, err = await self._run_cmd(pytest_cmd, ws, timeout_seconds=45.0)
+                        evidence["pytest_output"] = (out or err)[:1500]
+                        if code == 0:
+                            passed_checks.append("pytest_suite")
+                        else:
+                            failed_checks.append(f"pytest failed (exit {code}): {(err or out)[:300]}")
+                            suggested_corrections.append("Inspect failing pytest assertions and fix implementation.")
 
                 pkg_json = ws / "package.json"
                 if pkg_json.exists() and (ws / "node_modules").is_dir() and shutil.which("npm"):

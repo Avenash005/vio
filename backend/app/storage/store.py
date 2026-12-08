@@ -92,6 +92,13 @@ class CommandSpaceStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = asyncio.Lock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        try:
+            import os
+
+            if os.name != "nt" and self._db_path.exists():
+                os.chmod(self._db_path, 0o600)
+        except OSError:
+            pass
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout = 5000;")
         self._conn.execute("PRAGMA foreign_keys = ON;")
@@ -106,29 +113,29 @@ class CommandSpaceStore:
         row = self._conn.execute("SELECT id FROM projects LIMIT 1").fetchone()
         now = _utc_now()
         if row is None:
-            self._conn.execute(
-                """
-                INSERT INTO projects (id, name, description, repo_path, context_id, created_at_utc, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    "proj-default",
-                    "Violet Workspace",
-                    "Primary multi-agent engineering workspace",
-                    ".",
-                    "ctx-proj-default",
-                    now,
-                    now,
-                ),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO conversations (id, project_id, title, created_at_utc, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                ("conv-default", "proj-default", "Main Command Space", now, now),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO projects (id, name, description, repo_path, context_id, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "proj-default",
+                        "Violet Workspace",
+                        "Primary multi-agent engineering workspace",
+                        ".",
+                        "ctx-proj-default",
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO conversations (id, project_id, title, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("conv-default", "proj-default", "Main Command Space", now, now),
+                )
 
     async def list_projects(self) -> list[ProjectRecord]:
         async with self._lock:
@@ -151,22 +158,22 @@ class CommandSpaceStore:
         proj_id = f"proj-{uuid4().hex[:8]}"
         ctx_id = f"ctx-{proj_id}"
         async with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO projects (id, name, description, repo_path, context_id, created_at_utc, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (proj_id, name, description, repo_path, ctx_id, now, now),
-            )
             conv_id = f"conv-{uuid4().hex[:8]}"
-            self._conn.execute(
-                """
-                INSERT INTO conversations (id, project_id, title, created_at_utc, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (conv_id, proj_id, f"{name} — Command Space", now, now),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO projects (id, name, description, repo_path, context_id, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (proj_id, name, description, repo_path, ctx_id, now, now),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO conversations (id, project_id, title, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (conv_id, proj_id, f"{name} — Command Space", now, now),
+                )
         return ProjectRecord(
             id=proj_id,
             name=name,
@@ -206,14 +213,14 @@ class CommandSpaceStore:
             ).fetchone()
             if proj is None:
                 raise KeyError(f"Unknown project '{project_id}'")
-            self._conn.execute(
-                """
-                INSERT INTO conversations (id, project_id, title, created_at_utc, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (conv_id, project_id, title, now, now),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO conversations (id, project_id, title, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (conv_id, project_id, title, now, now),
+                )
         return ConversationRecord(
             id=conv_id,
             project_id=project_id,
@@ -329,19 +336,19 @@ class CommandSpaceStore:
         now = _utc_now()
         allow_int = 1 if allow_model_fallback else 0
         async with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO agent_model_assignments (agent_id, model_profile_id, provider_id, allow_fallback, updated_at_utc)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(agent_id) DO UPDATE SET
-                    model_profile_id = excluded.model_profile_id,
-                    provider_id = excluded.provider_id,
-                    allow_fallback = excluded.allow_fallback,
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (agent_id, model_profile_id, provider_id, allow_int, now),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO agent_model_assignments (agent_id, model_profile_id, provider_id, allow_fallback, updated_at_utc)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(agent_id) DO UPDATE SET
+                        model_profile_id = excluded.model_profile_id,
+                        provider_id = excluded.provider_id,
+                        allow_fallback = excluded.allow_fallback,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (agent_id, model_profile_id, provider_id, allow_int, now),
+                )
         return AgentModelAssignmentRecord(
             agent_id=agent_id,
             model_profile_id=model_profile_id,
@@ -983,6 +990,35 @@ class CommandSpaceStore:
             d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
             return d
 
+    async def get_approval_record(self, approval_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM approval_records WHERE id = ?", (approval_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            d = dict(row)
+            try:
+                d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
+            except ValueError:
+                d["metadata"] = {}
+            return d
+
+    async def consume_approval_record(self, approval_id: str) -> bool:
+        """Atomically mark an approved record as consumed so HTTP approval_id cannot be replayed."""
+        now = _utc_now()
+        async with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE approval_records
+                    SET status = 'consumed', decided_at_utc = COALESCE(decided_at_utc, ?)
+                    WHERE id = ? AND status = 'approved'
+                    """,
+                    (now, approval_id),
+                )
+                return cur.rowcount > 0
+
     async def list_approval_records(
         self, *, task_id: str | None = None, status: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:
@@ -1123,3 +1159,527 @@ class CommandSpaceStore:
                     (max(1, limit),),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    # --- Persistent Agent MessageBus ---
+
+    @staticmethod
+    def _row_to_agent_message(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            metadata = json.loads(d.pop("metadata_json", "{}"))
+        except ValueError:
+            metadata = {}
+        try:
+            read_by = json.loads(d.pop("read_by_json", "[]"))
+        except ValueError:
+            read_by = []
+        try:
+            acked_by = json.loads(d.pop("acked_by_json", "[]"))
+        except ValueError:
+            acked_by = []
+        d["metadata"] = metadata if isinstance(metadata, dict) else {}
+        d["read_by"] = [str(x) for x in read_by] if isinstance(read_by, list) else []
+        d["acked_by"] = [str(x) for x in acked_by] if isinstance(acked_by, list) else []
+        d["read"] = bool(d.pop("read_flag", 0))
+        d["acknowledged"] = d.get("delivery_status") == "acknowledged" or bool(d["acked_by"])
+        return d
+
+    async def insert_agent_message(self, message: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Persist a message atomically, returning (record, deduplicated)."""
+        idem_key = message.get("idempotency_key")
+        meta_json = json.dumps(message.get("metadata") or {})
+        read_by_json = json.dumps(message.get("read_by") or [])
+        acked_by_json = json.dumps(message.get("acked_by") or [])
+        created_at = str(message.get("created_at_utc") or _utc_now())
+        updated_at = str(message.get("updated_at_utc") or created_at)
+
+        async with self._lock:
+            if idem_key:
+                existing = self._conn.execute(
+                    "SELECT * FROM agent_messages WHERE idempotency_key = ? LIMIT 1",
+                    (idem_key,),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_agent_message(existing), True
+
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT INTO agent_messages (
+                            id, from_agent_id, to_agent_id, task_id, context_id,
+                            message_type, content, metadata_json, idempotency_key,
+                            delivery_status, read_flag, read_by_json, acked_by_json,
+                            created_at_utc, updated_at_utc, acked_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            message["id"],
+                            message["from_agent_id"],
+                            message["to_agent_id"],
+                            message.get("task_id"),
+                            message.get("context_id"),
+                            message["message_type"],
+                            message["content"],
+                            meta_json,
+                            idem_key,
+                            message.get("delivery_status") or "delivered",
+                            1 if message.get("read") else 0,
+                            read_by_json,
+                            acked_by_json,
+                            created_at,
+                            updated_at,
+                            message.get("acked_at_utc"),
+                        ),
+                    )
+            except sqlite3.IntegrityError:
+                if idem_key:
+                    existing = self._conn.execute(
+                        "SELECT * FROM agent_messages WHERE idempotency_key = ? LIMIT 1",
+                        (idem_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        return self._row_to_agent_message(existing), True
+                raise
+
+            saved = self._conn.execute(
+                "SELECT * FROM agent_messages WHERE id = ?",
+                (message["id"],),
+            ).fetchone()
+            assert saved is not None
+            return self._row_to_agent_message(saved), False
+
+    async def get_agent_message(self, message_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+            return self._row_to_agent_message(row) if row is not None else None
+
+    async def find_agent_message_by_idempotency_key(
+        self, idempotency_key: str
+    ) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_messages WHERE idempotency_key = ? LIMIT 1",
+                (idempotency_key,),
+            ).fetchone()
+            return self._row_to_agent_message(row) if row is not None else None
+
+    async def list_agent_messages(
+        self,
+        *,
+        to_agent_id: str | None = None,
+        task_id: str | None = None,
+        context_id: str | None = None,
+        limit: int = 2000,
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if to_agent_id is not None:
+                clauses.append("to_agent_id IN (?, 'broadcast')")
+                params.append(to_agent_id)
+            if task_id is not None:
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            if context_id is not None:
+                clauses.append("context_id = ?")
+                params.append(context_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, limit))
+            rows = self._conn.execute(
+                f"SELECT * FROM agent_messages {where} ORDER BY created_at_utc ASC, rowid ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_agent_message(r) for r in rows]
+
+    async def update_agent_message_delivery(
+        self,
+        message_id: str,
+        *,
+        read_flag: bool,
+        read_by: list[str],
+        acked_by: list[str],
+        delivery_status: str,
+        acked_at_utc: str | None,
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        async with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE agent_messages
+                    SET read_flag = ?,
+                        read_by_json = ?,
+                        acked_by_json = ?,
+                        delivery_status = ?,
+                        acked_at_utc = ?,
+                        updated_at_utc = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        1 if read_flag else 0,
+                        json.dumps(read_by),
+                        json.dumps(acked_by),
+                        delivery_status,
+                        acked_at_utc,
+                        now,
+                        message_id,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    return None
+            row = self._conn.execute(
+                "SELECT * FROM agent_messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+            return self._row_to_agent_message(row) if row is not None else None
+
+    @staticmethod
+    def _row_to_tool_execution(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "execution_id": row["execution_id"],
+            "task_id": row["task_id"],
+            "agent_id": row["agent_id"],
+            "tool_id": row["tool_id"],
+            "scope": row["scope"],
+            "iteration": int(row["iteration"]),
+            "step_index": int(row["step_index"]),
+            "non_idempotent": bool(row["non_idempotent"]),
+            "external_side_effect": bool(row["external_side_effect"]),
+            "status": row["status"],
+            "arguments": json.loads(row["arguments_json"] or "{}"),
+            "output": json.loads(row["output_json"]) if row["output_json"] is not None else None,
+            "audit_id": row["audit_id"],
+            "error": row["error"],
+            "started_at_utc": row["started_at_utc"],
+            "completed_at_utc": row["completed_at_utc"],
+            "updated_at_utc": row["updated_at_utc"],
+        }
+
+    async def get_tool_execution(self, execution_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tool_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            return self._row_to_tool_execution(row) if row is not None else None
+
+    async def list_tool_executions(
+        self,
+        *,
+        task_id: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tool_executions {where_sql} ORDER BY started_at_utc ASC LIMIT ?"
+        params.append(max(1, limit))
+        async with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_tool_execution(r) for r in rows]
+
+    async def start_tool_execution(
+        self,
+        *,
+        execution_id: str,
+        task_id: str,
+        agent_id: str,
+        tool_id: str,
+        scope: str,
+        iteration: int,
+        step_index: int,
+        non_idempotent: bool,
+        external_side_effect: bool,
+        arguments: dict[str, Any],
+        status: str = "started",
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        args_json = json.dumps(arguments, sort_keys=True, default=str)
+        async with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO tool_executions (
+                        execution_id, task_id, agent_id, tool_id, scope, iteration, step_index,
+                        non_idempotent, external_side_effect, status, arguments_json,
+                        output_json, audit_id, error, started_at_utc, completed_at_utc, updated_at_utc
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, ?)
+                    ON CONFLICT(execution_id) DO UPDATE SET
+                        non_idempotent = excluded.non_idempotent,
+                        external_side_effect = excluded.external_side_effect,
+                        status = excluded.status,
+                        error = NULL,
+                        started_at_utc = excluded.started_at_utc,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        execution_id,
+                        task_id,
+                        agent_id,
+                        tool_id,
+                        scope,
+                        iteration,
+                        step_index,
+                        1 if non_idempotent else 0,
+                        1 if external_side_effect else 0,
+                        status,
+                        args_json,
+                        now,
+                        now,
+                    ),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM tool_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_tool_execution(row)
+
+    async def complete_tool_execution(
+        self,
+        execution_id: str,
+        *,
+        output: dict[str, Any],
+        audit_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        out_json = json.dumps(output, default=str)
+        async with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET status = 'completed',
+                        output_json = ?,
+                        audit_id = ?,
+                        error = NULL,
+                        completed_at_utc = ?,
+                        updated_at_utc = ?
+                    WHERE execution_id = ?
+                    """,
+                    (out_json, audit_id, now, now, execution_id),
+                )
+                if cur.rowcount == 0:
+                    return None
+            row = self._conn.execute(
+                "SELECT * FROM tool_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            return self._row_to_tool_execution(row) if row is not None else None
+
+    async def fail_tool_execution(
+        self,
+        execution_id: str,
+        *,
+        error: str,
+        status: str = "failed",
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        async with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE tool_executions
+                    SET status = ?,
+                        error = ?,
+                        updated_at_utc = ?
+                    WHERE execution_id = ?
+                    """,
+                    (status, error, now, execution_id),
+                )
+                if cur.rowcount == 0:
+                    return None
+            row = self._conn.execute(
+                "SELECT * FROM tool_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            return self._row_to_tool_execution(row) if row is not None else None
+
+    @staticmethod
+    def _row_to_review_finding(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "finding_id": row["finding_id"],
+            "severity": row["severity"],
+            "category": row["category"],
+            "file_path": row["file_path"],
+            "start_line": int(row["start_line"]),
+            "end_line": int(row["end_line"]),
+            "description": row["description"],
+            "technical_reasoning": row["technical_reasoning"],
+            "reproduction": row["reproduction"],
+            "remediation": row["remediation"],
+            "confidence": float(row["confidence"]),
+            "source": row["source"],
+            "evidence_excerpt": row["evidence_excerpt"],
+        }
+
+    def _row_to_review_report(self, row: sqlite3.Row) -> dict[str, Any]:
+        report = json.loads(row["report_json"])
+        finding_rows = self._conn.execute(
+            "SELECT * FROM review_findings WHERE review_id = ? ORDER BY start_line ASC, finding_id ASC",
+            (row["review_id"],),
+        ).fetchall()
+        if finding_rows:
+            report["findings"] = [self._row_to_review_finding(fr) for fr in finding_rows]
+        return report
+
+    async def find_review_by_fingerprint(self, fingerprint: str) -> dict[str, Any] | None:
+        if not fingerprint.strip():
+            return None
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM review_reports WHERE fingerprint = ? LIMIT 1",
+                (fingerprint.strip(),),
+            ).fetchone()
+            return self._row_to_review_report(row) if row is not None else None
+
+    async def get_review_report(self, review_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM review_reports WHERE review_id = ?",
+                (review_id,),
+            ).fetchone()
+            return self._row_to_review_report(row) if row is not None else None
+
+    async def upsert_review_report(self, report: dict[str, Any]) -> dict[str, Any]:
+        review_id = str(report["review_id"])
+        fp = report.get("fingerprint")
+        clean_fp = str(fp).strip() if isinstance(fp, str) and fp.strip() else None
+        now = _utc_now()
+        created = str(report.get("created_at_utc") or now)
+        updated = str(report.get("updated_at_utc") or now)
+        findings = list(report.get("findings") or [])
+
+        async with self._lock:
+            if clean_fp is not None:
+                existing = self._conn.execute(
+                    "SELECT * FROM review_reports WHERE fingerprint = ? LIMIT 1",
+                    (clean_fp,),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_review_report(existing)
+
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO review_reports (
+                        review_id, task_id, conversation_id, project_id, reviewer_agent_id,
+                        status, workspace_root, fingerprint, inspected_files_json,
+                        skipped_files_json, checks_json, model_id, provider_id,
+                        summary, report_json, created_at_utc, updated_at_utc
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(review_id) DO UPDATE SET
+                        status = excluded.status,
+                        inspected_files_json = excluded.inspected_files_json,
+                        skipped_files_json = excluded.skipped_files_json,
+                        checks_json = excluded.checks_json,
+                        model_id = excluded.model_id,
+                        provider_id = excluded.provider_id,
+                        summary = excluded.summary,
+                        report_json = excluded.report_json,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        review_id,
+                        report.get("task_id"),
+                        report.get("conversation_id"),
+                        report.get("project_id"),
+                        str(report.get("reviewer_agent_id") or "code_reviewer"),
+                        str(report.get("status") or "BLOCKED"),
+                        report.get("workspace_root"),
+                        clean_fp,
+                        json.dumps(report.get("inspected_files") or [], default=str),
+                        json.dumps(report.get("skipped_files") or [], default=str),
+                        json.dumps(report.get("checks") or [], default=str),
+                        report.get("model_id"),
+                        report.get("provider_id"),
+                        str(report.get("summary") or ""),
+                        json.dumps(report, default=str),
+                        created,
+                        updated,
+                    ),
+                )
+                self._conn.execute(
+                    "DELETE FROM review_findings WHERE review_id = ?",
+                    (review_id,),
+                )
+                for f in findings:
+                    fid = str(f["finding_id"])
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO review_findings (
+                            id, review_id, finding_id, severity, category, file_path,
+                            start_line, end_line, description, technical_reasoning,
+                            reproduction, remediation, confidence, source,
+                            evidence_excerpt, created_at_utc
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"{review_id}:{fid}",
+                            review_id,
+                            fid,
+                            str(f["severity"]),
+                            str(f["category"]),
+                            str(f["file_path"]),
+                            int(f["start_line"]),
+                            int(f["end_line"]),
+                            str(f["description"]),
+                            str(f["technical_reasoning"]),
+                            str(f["reproduction"]),
+                            str(f["remediation"]),
+                            float(f.get("confidence", 0.5)),
+                            str(f.get("source") or "llm_validated"),
+                            str(f.get("evidence_excerpt") or ""),
+                            created,
+                        ),
+                    )
+            row = self._conn.execute(
+                "SELECT * FROM review_reports WHERE review_id = ?",
+                (review_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_review_report(row)
+
+    async def list_review_reports(
+        self,
+        *,
+        task_id: str | None = None,
+        project_id: str | None = None,
+        conversation_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if conversation_id is not None:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM review_reports {where_sql} ORDER BY created_at_utc DESC LIMIT ?"
+        params.append(max(1, limit))
+        async with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_review_report(r) for r in rows]

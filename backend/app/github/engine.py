@@ -255,7 +255,12 @@ class GitHubEngineeringEngine:
         agent_id: str = "chief_architect",
     ) -> GitHubRepoDiscoveryResponse:
         start = time.perf_counter()
-        path = f"/orgs/{org}/repos" if org else "/user/repos"
+        if org is not None:
+            cleaned_org = org.strip()
+            self._api.validate_owner_repo(cleaned_org, "repo")
+            path = f"/orgs/{cleaned_org}/repos"
+        else:
+            path = "/user/repos"
         data, _ = await self._api.request_json(
             "GET",
             path,
@@ -632,11 +637,13 @@ class GitHubEngineeringEngine:
             start=start,
             arguments={**args, "remote_url": remote_url},
         )
+        from app.tools.audit import _redact_string
+
         return GitPushResponse(
             pushed=True,
             remote=request.remote,
             branch_name=pushed,
-            remote_url=remote_url,
+            remote_url=_redact_string(remote_url) if remote_url else None,
         )
 
     # --- 7, 8, 9. Pull Requests & Issues ---

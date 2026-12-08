@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from app.core.config import AppSettings
 from app.core.system_info import GpuStatus, probe_nvidia_gpu, probe_nvidia_gpu_async
+from app.models.circuit_breaker import CircuitBreakerRegistry
 from app.models.errors import NoEligibleModelError
 from app.models.ollama import OllamaClient
 from app.models.registry import ModelRegistry
@@ -33,11 +34,16 @@ class ModelRouter:
         ollama_client: OllamaClient,
         *,
         gpu_probe: Callable[[], GpuStatus] = probe_nvidia_gpu,
+        circuit_breakers: CircuitBreakerRegistry | None = None,
     ) -> None:
         self._model_registry = model_registry
         self._settings = settings
         self._ollama_client = ollama_client
         self._gpu_probe = gpu_probe
+        self._circuit_breakers = circuit_breakers
+
+    def set_circuit_breakers(self, circuit_breakers: CircuitBreakerRegistry | None) -> None:
+        self._circuit_breakers = circuit_breakers
 
     async def route(
         self,
@@ -46,8 +52,10 @@ class ModelRouter:
         active_local_vram_mb: int = 0,
         active_local_large_models: int = 0,
         ollama_status_override: OllamaConnectivityStatus | None = None,
+        circuit_breakers_override: CircuitBreakerRegistry | None = None,
     ) -> RoutingDecision:
         """Evaluate all configured models and return the highest-scoring routing decision."""
+        breakers = circuit_breakers_override or self._circuit_breakers
         if ollama_status_override is not None:
             ollama_status = ollama_status_override
         elif request.probe_ollama:
@@ -80,8 +88,26 @@ class ModelRouter:
 
         evaluations: list[RoutingCandidateScore] = []
         eligible_pairs: list[tuple[ModelStatus, float, list[str]]] = []
+        circuit_blocked_models: list[str] = []
 
         for model in candidates:
+            circuit_blocked = False
+            if breakers is not None:
+                routable, _, _, cb_reason = breakers.is_routable(model.provider_id, model.id)
+                if not routable:
+                    circuit_blocked = True
+                    circuit_blocked_models.append(model.id)
+                    evaluations.append(
+                        RoutingCandidateScore(
+                            model_id=model.id,
+                            provider_id=model.provider_id,
+                            eligible=False,
+                            score=0.0,
+                            reasons=[cb_reason or "Circuit breaker OPEN"],
+                        )
+                    )
+                    continue
+
             eligible, score, reasons = self._score_candidate(
                 model=model,
                 request=request,
@@ -147,6 +173,7 @@ class ModelRouter:
             vram_budget_mb=vram_budget_mb,
             available_vram_mb=available_vram_mb,
             candidates_evaluated=evaluations,
+            circuit_blocked_models=circuit_blocked_models,
         )
 
     async def _resolve_available_vram_mb(self, active_local_vram_mb: int) -> int | None:

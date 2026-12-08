@@ -29,16 +29,22 @@ from app.models.schemas import (
 
 
 def _decode_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if raw_args is None or raw_args == "":
+        return {}
     if isinstance(raw_args, dict):
         return raw_args
-    if isinstance(raw_args, str) and raw_args.strip():
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}
         try:
-            parsed = json.loads(raw_args)
+            parsed = json.loads(stripped)
             if isinstance(parsed, dict):
                 return parsed
+            return {"__malformed_arguments_error__": "Tool call arguments JSON must be an object"}
         except ValueError:
-            pass
-    return {}
+            return {"__malformed_arguments_error__": "Tool call arguments must be valid JSON"}
+    return {"__malformed_arguments_error__": f"Unsupported tool argument type: {type(raw_args).__name__}"}
 
 
 def build_openai_chat_payload(

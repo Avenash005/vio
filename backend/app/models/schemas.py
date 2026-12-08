@@ -201,6 +201,8 @@ class InferenceResponse(BaseModel):
     provider_id: str
     model: str
     model_profile_id: str | None = None
+    requested_model_id: str | None = None
+    selected_model_id: str | None = None
     content: str
     tool_calls: list[ToolCallRequest] = Field(default_factory=list)
     finish_reason: str | None = None
@@ -210,6 +212,8 @@ class InferenceResponse(BaseModel):
     tokens_per_second: float | None = Field(default=None, ge=0.0)
     load_duration_ms: float | None = Field(default=None, ge=0.0)
     fallback_used: bool = False
+    fallback_reason: str | None = None
+    attempts: int = 1
 
 
 class StreamChunk(BaseModel):
@@ -238,6 +242,44 @@ class ProviderHealthStatus(BaseModel):
     latency_ms: float | None = Field(default=None, ge=0.0)
     error: str | None = None
     checked_at_utc: str
+    circuit_state: Literal["closed", "open", "half_open"] = "closed"
+    last_success_at_utc: str | None = None
+    last_error_at_utc: str | None = None
+    error_count: int = Field(default=0, ge=0)
+    consecutive_failures: int = Field(default=0, ge=0)
+    cached: bool = False
+
+
+class CircuitBreakerStatusSnapshot(BaseModel):
+    """Point-in-time circuit breaker state for a provider or model."""
+
+    scope: Literal["provider", "model"]
+    target_id: str
+    provider_id: str
+    model_id: str | None = None
+    state: Literal["closed", "open", "half_open"]
+    consecutive_failures: int = Field(default=0, ge=0)
+    failure_count: int = Field(default=0, ge=0)
+    rate_limit_count: int = Field(default=0, ge=0)
+    cooldown_seconds: float = Field(default=30.0, ge=0.0)
+    cooldown_remaining_seconds: float = Field(default=0.0, ge=0.0)
+    probe_in_flight: bool = False
+    last_failure_reason: str | None = None
+    opened_at_utc: str | None = None
+    last_failure_at_utc: str | None = None
+    last_success_at_utc: str | None = None
+
+
+class ProviderAndModelCircuitHealthResponse(BaseModel):
+    """Combined cached provider health and circuit-breaker telemetry snapshot."""
+
+    count: int = Field(ge=0)
+    healthy_count: int = Field(ge=0)
+    monitor_running: bool = False
+    cache_ttl_seconds: float = Field(default=15.0, ge=0.0)
+    providers: list[ProviderHealthStatus]
+    provider_circuits: list[CircuitBreakerStatusSnapshot] = Field(default_factory=list)
+    model_circuits: list[CircuitBreakerStatusSnapshot] = Field(default_factory=list)
 
 
 class ProviderHealthListResponse(BaseModel):
@@ -326,6 +368,7 @@ class RoutingDecision(BaseModel):
     vram_budget_mb: int = Field(ge=0)
     available_vram_mb: int | None = Field(default=None, ge=0)
     candidates_evaluated: list[RoutingCandidateScore] = Field(default_factory=list)
+    circuit_blocked_models: list[str] = Field(default_factory=list)
 
 
 class UnifiedGenerateRequest(BaseModel):

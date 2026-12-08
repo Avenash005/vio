@@ -49,17 +49,20 @@ router = APIRouter(prefix="/github", tags=["github"])
 
 
 def _map_github_error(exc: Exception) -> HTTPException:
+    from app.tools.audit import _redact_string
+
+    safe_detail = _redact_string(str(exc))
     if isinstance(exc, (GitHubWriteDisabledError, ProtectedBranchError)):
-        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=safe_detail)
     if isinstance(exc, GitApprovalRequiredError):
         return HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"message": str(exc), "action": exc.action},
+            detail={"message": safe_detail, "action": exc.action},
         )
     if isinstance(exc, GitHubAuthError):
-        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=safe_detail)
     if isinstance(exc, (GitHubApiError, GitHubEngineError)):
-        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safe_detail)
     return HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="Internal GitHub engine error",

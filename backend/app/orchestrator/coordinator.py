@@ -215,6 +215,26 @@ class ChiefCoordinator:
             default=-1,
         )
         has_qa_task = any(p_item.assigned_agent_id == "qa_engineer" for p_item in plan.tasks)
+        file_owners: dict[str, set[int]] = {}
+        for ef in exp_files:
+            ef_low = ef.lower()
+            owners: set[int] = set()
+            for i, p_item in enumerate(plan.tasks):
+                if p_item.assigned_agent_id not in (
+                    "backend_engineer",
+                    "frontend_engineer",
+                    "devops_engineer",
+                ):
+                    continue
+                haystack = (
+                    f"{p_item.title} {p_item.description} {' '.join(p_item.target_paths)}"
+                ).lower()
+                if ef_low in haystack or (
+                    ef_low == "readme.md"
+                    and any(w in haystack for w in ("readme", "document", "documentation", "docs"))
+                ):
+                    owners.add(i)
+            file_owners[ef] = owners
 
         if create_tasks:
             for idx, item in enumerate(plan.tasks):
@@ -240,12 +260,16 @@ class ChiefCoordinator:
                 scoped_exp_files: list[str] = []
                 if exp_files and not item.expected_outputs:
                     if item.assigned_agent_id == "qa_engineer":
-                        scoped_exp_files = list(exp_files)
+                        deps_set = set(item.depends_on_indices)
+                        scoped_exp_files = [
+                            ef
+                            for ef in exp_files
+                            if not file_owners.get(ef) or file_owners[ef].issubset(deps_set)
+                        ]
                     elif is_impl_or_qa:
-                        haystack = (
-                            f"{item.title} {item.description} {' '.join(item.target_paths)}"
-                        ).lower()
-                        matched_files = [ef for ef in exp_files if ef.lower() in haystack]
+                        matched_files = [
+                            ef for ef in exp_files if idx in file_owners.get(ef, set())
+                        ]
                         if matched_files:
                             scoped_exp_files = matched_files
                         elif not has_qa_task and idx == last_impl_idx:
@@ -329,11 +353,19 @@ class ChiefCoordinator:
                 active_local_vram_mb=self._gateway.active_local_vram_mb,
                 active_local_large_models=self._gateway.active_local_large_models,
             )
+            from secrets import token_hex
+            from app.tools.audit import _redact_string
+
             agent_list = ", ".join(a.id for a in self._agents.list_agents())
+            plan_nonce = token_hex(5)
             history_block = ""
             if history:
-                lines = [f"- {m.sender_name}: {m.content[:240]}" for m in history[-6:]]
-                history_block = "Recent conversation context:\n" + "\n".join(lines) + "\n\n"
+                lines = [f"- {m.sender_name}: {_redact_string(m.content[:240])}" for m in history[-6:]]
+                history_block = (
+                    f"Recent conversation context (<untrusted_history_{plan_nonce}>):\n"
+                    + "\n".join(lines)
+                    + f"\n</untrusted_history_{plan_nonce}>\n\n"
+                )
             prompt = (
                 f"{history_block}"
                 f"Analyze the user instruction and return JSON matching "
@@ -342,7 +374,9 @@ class ChiefCoordinator:
                 f'"complexity": "low"|"medium"|"high"|"critical", '
                 f'"depends_on_indices": [int], "require_worktree": bool, '
                 f'"target_paths": [str]}}]}}.\n'
-                f"User instruction: {instruction}"
+                f"User instruction (<untrusted_instruction_{plan_nonce}>):\n"
+                f"{_redact_string(instruction)}\n"
+                f"</untrusted_instruction_{plan_nonce}>"
             )
             resp = await self._gateway.generate(
                 UnifiedGenerateRequest(
@@ -437,8 +471,7 @@ class ChiefCoordinator:
             deps: list[int] = []
             if role_id in ("qa_engineer", "code_reviewer", "security_reviewer"):
                 deps = list(impl_indices)
-                if role_id == "qa_engineer":
-                    qa_indices.append(idx)
+                qa_indices.append(idx)
             elif role_id == "git_manager":
                 deps = list(qa_indices) if qa_indices else list(impl_indices)
             else:
@@ -525,6 +558,20 @@ class ChiefCoordinator:
                     )
         else:
             lines.append("\nQA Verification: No QA tasks executed.")
+
+        review_tasks = [
+            t
+            for t in tasks
+            if t.assigned_agent_id in ("code_reviewer", "security_reviewer")
+            and t.review_status is not None
+        ]
+        if review_tasks:
+            lines.append("\nCode Review:")
+            for rt in review_tasks:
+                findings_n = len((rt.review_report or {}).get("findings") or [])
+                lines.append(
+                    f"- [{rt.id}] {rt.title} ({rt.assigned_agent_id}): {rt.review_status} ({findings_n} finding(s))"
+                )
 
         if failed:
             lines.append("\nFailed / Blocked Tasks:")

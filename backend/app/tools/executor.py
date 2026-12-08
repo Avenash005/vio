@@ -58,7 +58,12 @@ class ToolExecutor:
         default_root = self._settings.project_root.resolve()
         if not project_repo_root:
             return default_root
-        candidate = Path(project_repo_root).resolve()
+        cleaned = project_repo_root.strip()
+        if "\x00" in cleaned or cleaned.startswith(("\\\\", "//")):
+            raise ToolValidationError(f"Invalid repository root '{project_repo_root}'")
+        if len(cleaned) >= 2 and cleaned[1] == ":" and not Path(cleaned).is_absolute():
+            raise ToolValidationError(f"Drive-relative repository root '{project_repo_root}' is forbidden")
+        candidate = Path(cleaned).resolve()
         # Reject filesystem roots and OS directories outright.
         if candidate == candidate.parent or str(candidate).lower().startswith(("c:\\windows", "/etc", "/usr", "/bin")):
             raise ToolPermissionDeniedError(f"Forbidden repository root '{project_repo_root}'")
@@ -66,7 +71,6 @@ class ToolExecutor:
         if not (
             candidate.is_relative_to(default_root)
             or candidate.is_relative_to(workspace_dir)
-            or candidate.is_relative_to(workspace_dir.parent)
         ):
             raise ToolPermissionDeniedError(
                 f"Repository root '{project_repo_root}' is outside permitted boundaries"
@@ -84,13 +88,19 @@ class ToolExecutor:
         project_repo_root: str | None = None,
     ) -> tuple[Path, Path]:
         safe_project_id = _validate_project_id(project_id)
+        default_root = self._settings.project_root.resolve()
         repo_root = self._validate_repo_root(project_repo_root)
         workspace_dir = self._settings.workspace_dir.resolve()
         projects_root = (workspace_dir / "projects").resolve()
         allowed_project_ws = (projects_root / safe_project_id).resolve() if safe_project_id else None
 
         if requested_dir is not None:
-            candidate = Path(requested_dir).resolve()
+            cleaned_req = requested_dir.strip()
+            if "\x00" in cleaned_req or cleaned_req.startswith(("\\\\", "//")):
+                raise ToolValidationError(f"Invalid working directory '{requested_dir}'")
+            if len(cleaned_req) >= 2 and cleaned_req[1] == ":" and not Path(cleaned_req).is_absolute():
+                raise ToolValidationError(f"Drive-relative working directory '{requested_dir}' is forbidden")
+            candidate = Path(cleaned_req).resolve()
             if safe_project_id is not None and allowed_project_ws is not None:
                 # Strict cross-project boundary: never allow entering another project's workspace
                 if candidate.is_relative_to(projects_root) and not candidate.is_relative_to(
@@ -105,6 +115,12 @@ class ToolExecutor:
                 ):
                     raise ToolValidationError(
                         f"Working directory '{requested_dir}' is outside permitted repository/workspace for project '{safe_project_id}'"
+                    )
+                if candidate == default_root and allowed_project_ws.exists() and (
+                    tool_id in ("fs.write_file", "fs.delete_file", "browser.screenshot") or destructive
+                ):
+                    raise ToolPermissionDeniedError(
+                        f"Project-scoped write '{tool_id}' cannot target host repository root directly"
                     )
                 return candidate, repo_root
 
@@ -201,6 +217,10 @@ class ToolExecutor:
 
         try:
             raw_args = request.arguments
+            if not isinstance(raw_args, dict):
+                raise ToolValidationError(f"Tool '{tool_id}' arguments must be a JSON object")
+            if "__malformed_arguments_error__" in raw_args:
+                raise ToolValidationError(str(raw_args["__malformed_arguments_error__"]))
             if tool.input_model is MCPProxyInput and "arguments" not in raw_args:
                 raw_args = {"arguments": raw_args}
             validated = tool.input_model.model_validate(raw_args)
@@ -212,6 +232,22 @@ class ToolExecutor:
                 project_id=request.project_id,
                 project_repo_root=request.project_repo_root,
             )
+            if (
+                raw_val := (
+                    raw_args.get("output_path")
+                    if tool_id == "browser.screenshot"
+                    else raw_args.get("path")
+                    if tool_id in ("fs.write_file", "fs.delete_file")
+                    else None
+                )
+            ):
+                # Protect Violet's own YAML configuration files when operating against project_root
+                cfg_dir = self._settings.config_dir.resolve()
+                cand_cfg = (working_dir / str(raw_val)).resolve()
+                if cand_cfg.is_relative_to(cfg_dir):
+                    raise ToolPermissionDeniedError(
+                        f"Direct modification of configuration directory '{cfg_dir.name}/' is forbidden"
+                    )
             # Prevent relative target arguments from crossing into another project's workspace
             if request.project_id is not None:
                 safe_pid = _validate_project_id(request.project_id)

@@ -3,25 +3,14 @@
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 from typing import Any
 
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(sk-[A-Za-z0-9_\-]{12,})"),
-    re.compile(r"(gh[pousr]_[A-Za-z0-9_]{16,})"),
-    re.compile(r"(github_pat_[A-Za-z0-9_]{16,})"),
-    re.compile(r"(AIza[0-9A-Za-z\-_]{20,})"),
-    re.compile(r"(https?://[^:\s/]+:[^@\s/]+@)", re.IGNORECASE),
-    re.compile(r"(Bearer\s+[A-Za-z0-9\-._~+/]+=*)", re.IGNORECASE),
-)
+from app.tools.audit import _redact_string
 
 
 def _redact_text(text: str) -> str:
-    redacted = text
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    return _redact_string(text)
 
 
 class SecretRedactionFilter(logging.Filter):
@@ -71,5 +60,13 @@ def configure_logging(log_level: str = "INFO", log_dir: Path | None = None) -> l
         file_handler.setFormatter(formatter)
         file_handler.addFilter(redaction_filter)
         logger.addHandler(file_handler)
+
+    # Also attach redaction filter to sibling Violet namespace and root logger handlers
+    violet_ns_logger = logging.getLogger("violet")
+    if not any(isinstance(f, SecretRedactionFilter) for f in violet_ns_logger.filters):
+        violet_ns_logger.addFilter(redaction_filter)
+    root_logger = logging.getLogger()
+    if not any(isinstance(f, SecretRedactionFilter) for f in root_logger.filters):
+        root_logger.addFilter(redaction_filter)
 
     return logger

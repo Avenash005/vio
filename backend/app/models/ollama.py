@@ -72,22 +72,30 @@ class OllamaClient:
                 installed_count=len(installed),
             )
         except httpx.TimeoutException:
+            from app.tools.audit import _redact_string
+
             return OllamaConnectivityStatus(
                 connected=False,
-                base_url=self.base_url,
-                error=f"Timed out connecting to Ollama at {self.base_url} after {self.timeout_seconds}s",
+                base_url=_redact_string(self.base_url),
+                error=_redact_string(
+                    f"Timed out connecting to Ollama at {self.base_url} after {self.timeout_seconds}s"
+                ),
             )
         except httpx.RequestError as exc:
+            from app.tools.audit import _redact_string
+
             return OllamaConnectivityStatus(
                 connected=False,
-                base_url=self.base_url,
-                error=f"Could not connect to Ollama at {self.base_url}: {exc}",
+                base_url=_redact_string(self.base_url),
+                error=_redact_string(f"Could not connect to Ollama at {self.base_url}: {exc}"),
             )
         except (httpx.HTTPStatusError, ValueError) as exc:
+            from app.tools.audit import _redact_string
+
             return OllamaConnectivityStatus(
                 connected=False,
-                base_url=self.base_url,
-                error=f"Unexpected Ollama response from {self.base_url}: {exc}",
+                base_url=_redact_string(self.base_url),
+                error=_redact_string(f"Unexpected Ollama response from {self.base_url}: {exc}"),
             )
 
     async def list_running_models(self) -> OllamaRunningStatus:
@@ -105,7 +113,9 @@ class OllamaClient:
                 resp.raise_for_status()
                 payload = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            return OllamaRunningStatus(connected=False, error=str(exc))
+            from app.tools.audit import _redact_string
+
+            return OllamaRunningStatus(connected=False, error=_redact_string(str(exc)))
 
         raw_models = payload.get("models", []) if isinstance(payload, dict) else []
         running: list[OllamaRunningModel] = []

@@ -40,6 +40,7 @@ from app.models.schemas import (
     OllamaConnectivityStatus,
     OllamaLoadRequest,
     OllamaRunningStatus,
+    ProviderAndModelCircuitHealthResponse,
     ProviderHealthListResponse,
     ProviderListResponse,
     RoutingDecision,
@@ -47,19 +48,22 @@ from app.models.schemas import (
     UnifiedGenerateRequest,
 )
 
+from app.tools.audit import _redact_string
+
 router = APIRouter(prefix="/models", tags=["models"])
 
 
 def _map_provider_error(exc: ProviderError) -> HTTPException:
+    detail = _redact_string(str(exc))
     if isinstance(exc, ProviderAuthError):
-        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
     if isinstance(exc, ProviderTimeoutError):
-        return HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=detail)
     if isinstance(exc, ProviderRateLimitError):
-        return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail)
     if isinstance(exc, ProviderUnavailableError):
-        return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
-    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
 
 @router.get("", response_model=ModelListResponse, summary="List configured models and runtime availability")
@@ -103,13 +107,33 @@ def list_providers(
 @router.get(
     "/providers/health",
     response_model=ProviderHealthListResponse,
-    summary="Check live health across all registered model providers",
+    summary="Check live or cached health across all registered model providers",
 )
 async def check_providers_health(
+    refresh: bool = Query(
+        default=False,
+        description="When true, bypass health cache TTL and run fresh probes immediately",
+    ),
     provider_manager: ProviderManager = Depends(get_provider_manager),
 ) -> ProviderHealthListResponse:
-    """Execute concurrent health checks across Ollama and configured cloud providers."""
-    return await provider_manager.check_all_health()
+    """Return cached provider health within TTL, or run concurrent probes without retries."""
+    return await provider_manager.check_all_health(force_refresh=refresh)
+
+
+@router.get(
+    "/health/circuits",
+    response_model=ProviderAndModelCircuitHealthResponse,
+    summary="Inspect cached provider health and per-provider/per-model circuit breaker states",
+)
+async def get_health_and_circuits(
+    refresh: bool = Query(
+        default=False,
+        description="When true, refresh provider health probes before returning snapshot",
+    ),
+    provider_manager: ProviderManager = Depends(get_provider_manager),
+) -> ProviderAndModelCircuitHealthResponse:
+    """Return cached health telemetry, circuit states, cooldown timers, and monitor status."""
+    return await provider_manager.get_circuit_health_snapshot(refresh=refresh)
 
 
 @router.get(
@@ -163,7 +187,7 @@ async def load_ollama_model(
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to load Ollama model '{request.model}': {exc}",
+            detail=_redact_string(f"Failed to load Ollama model '{request.model}': {exc}"),
         ) from exc
 
 
@@ -182,7 +206,7 @@ async def unload_ollama_model(
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to unload Ollama model '{request.model}': {exc}",
+            detail=_redact_string(f"Failed to unload Ollama model '{request.model}': {exc}"),
         ) from exc
 
 

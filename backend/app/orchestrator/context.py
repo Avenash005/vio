@@ -54,7 +54,9 @@ class SharedContextStore:
         author_agent_id: str = "orchestrator",
     ) -> ContextEntry:
         """Store or update a key inside a shared context namespace."""
-        stored_val = copy.deepcopy(value)
+        from app.tools.audit import sanitize_audit_value
+
+        stored_val = sanitize_audit_value(copy.deepcopy(value), key_hint=key)
         entry = ContextEntry(
             key=key,
             value=stored_val,
@@ -99,6 +101,8 @@ class SharedContextStore:
         model_id: str | None = None,
     ) -> None:
         """Append an execution artifact summary to a shared context."""
+        from app.tools.audit import _redact_string
+
         async with self._lock:
             items = self._artifacts.setdefault(context_id, [])
             items.append(
@@ -106,7 +110,7 @@ class SharedContextStore:
                     "task_id": task_id,
                     "agent_id": agent_id,
                     "model_id": model_id,
-                    "summary": summary,
+                    "summary": _redact_string(summary),
                     "created_at_utc": _utc_now(),
                 }
             )
@@ -129,7 +133,9 @@ class SharedContextStore:
 
     async def set_agent_memory(self, agent_id: str, key: str, value: Any) -> None:
         """Store private working memory for a specific agent role."""
-        stored_val = copy.deepcopy(value)
+        from app.tools.audit import sanitize_audit_value
+
+        stored_val = sanitize_audit_value(copy.deepcopy(value), key_hint=key)
         async with self._lock:
             mem = self._agent_memory.setdefault(agent_id, {})
             mem[key] = stored_val

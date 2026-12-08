@@ -9,13 +9,14 @@ import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
 
 from app.core.config import CredentialResolver, load_yaml_file
 from app.tools.base import BaseTool
-from app.tools.errors import ToolExecutionError, ToolPermissionDeniedError
+from app.tools.errors import ToolExecutionError, ToolPermissionDeniedError, ToolValidationError
 from app.tools.registry import ToolRegistry
 from app.tools.schemas import (
     MCPDiscoverResponse,
@@ -98,6 +99,22 @@ class VioletLocalMCPServer(MCPTransport):
         raise ToolExecutionError(f"Unsupported MCP JSON-RPC method '{method}'")
 
 
+_MAX_MCP_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+
+def _validate_mcp_http_url(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ToolValidationError(f"Invalid MCP HTTP URL scheme/host: '{raw_url}'")
+    if parsed.username is not None or parsed.password is not None:
+        raise ToolValidationError("Embedded credentials in MCP URL are forbidden")
+    host = (parsed.hostname or "").lower()
+    if host in {"169.254.169.254", "169.254.170.2", "metadata.google.internal", "metadata.goog"}:
+        raise ToolValidationError(f"Access to metadata host '{host}' in MCP URL is forbidden")
+    return cleaned
+
+
 class HttpMCPTransport(MCPTransport):
     """HTTP JSON-RPC 2.0 MCP client transport."""
 
@@ -108,7 +125,7 @@ class HttpMCPTransport(MCPTransport):
         timeout_seconds: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._url = url
+        self._url = _validate_mcp_http_url(url)
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._seq = 0
@@ -121,7 +138,10 @@ class HttpMCPTransport(MCPTransport):
             "method": method,
             "params": params or {},
         }
-        kwargs: dict[str, Any] = {"timeout": self._timeout_seconds}
+        kwargs: dict[str, Any] = {
+            "timeout": self._timeout_seconds,
+            "follow_redirects": False,
+        }
         if self._transport is not None:
             kwargs["transport"] = self._transport
 
@@ -132,6 +152,8 @@ class HttpMCPTransport(MCPTransport):
                     json=payload,
                     headers={"Content-Type": "application/json", "Accept": "application/json"},
                 )
+                if len(resp.content) > _MAX_MCP_HTTP_RESPONSE_BYTES:
+                    raise ToolExecutionError("MCP HTTP response exceeds maximum allowed size (2 MiB)")
                 if resp.status_code >= 400:
                     raise ToolExecutionError(f"MCP HTTP {resp.status_code}: {resp.text[:200]}")
                 data = resp.json()
@@ -261,21 +283,62 @@ class MCPProxyOutput(BaseModel):
     is_error: bool = False
 
 
-_MUTATING_MCP_VERBS = (
-    "create",
-    "update",
-    "push",
-    "merge",
-    "delete",
-    "write",
-    "edit",
-    "remove",
-    "fork",
-    "move",
-    "copy",
-    "commit",
-    "add_",
+_READONLY_MCP_PREFIXES = (
+    "get_",
+    "list_",
+    "read_",
+    "search_",
+    "fetch_",
+    "query_",
+    "resolve_",
+    "check_",
+    "inspect_",
+    "ping",
+    "workspace_summary",
 )
+
+
+def _validate_against_json_schema(args: dict[str, Any], schema: dict[str, Any], tool_name: str) -> None:
+    """Validate MCP argument dictionary against advertised remote JSON schema."""
+    if not schema or schema.get("type") != "object":
+        return
+    props = schema.get("properties")
+    required = schema.get("required") or []
+    for req_key in required:
+        if req_key not in args:
+            raise ToolValidationError(
+                f"Missing required argument '{req_key}' for MCP tool '{tool_name}'"
+            )
+    if schema.get("additionalProperties") is False and isinstance(props, dict):
+        unknown = [k for k in args if k not in props]
+        if unknown:
+            raise ToolValidationError(
+                f"Unexpected argument(s) {unknown} for MCP tool '{tool_name}'"
+            )
+    if isinstance(props, dict):
+        type_map = {
+            "string": str,
+            "integer": int,
+            "number": (int, float),
+            "boolean": bool,
+            "array": list,
+            "object": dict,
+        }
+        for key, val in args.items():
+            prop_schema = props.get(key)
+            if not isinstance(prop_schema, dict):
+                continue
+            expected_type = prop_schema.get("type")
+            py_type = type_map.get(expected_type) if isinstance(expected_type, str) else None
+            if py_type is not None:
+                if expected_type == "integer" and isinstance(val, bool):
+                    raise ToolValidationError(f"Argument '{key}' for '{tool_name}' must be an integer")
+                if expected_type == "number" and isinstance(val, bool):
+                    raise ToolValidationError(f"Argument '{key}' for '{tool_name}' must be a number")
+                if not isinstance(val, py_type):
+                    raise ToolValidationError(
+                        f"Argument '{key}' for '{tool_name}' must match JSON type '{expected_type}'"
+                    )
 
 
 class MCPProxyTool(BaseTool):
@@ -321,21 +384,22 @@ class MCPProxyTool(BaseTool):
     ) -> MCPProxyOutput:
         assert isinstance(validated_input, MCPProxyInput)
         lowered_name = self._remote_name.lower()
+        is_readonly_name = lowered_name.replace("-", "_").startswith(_READONLY_MCP_PREFIXES)
         if (
             self._server.id == "github"
             and not self._github_write_enabled
-            and any(
-                kw in lowered_name
-                for kw in ("create", "update", "push", "merge", "delete", "write")
-            )
+            and not is_readonly_name
         ):
             raise ToolPermissionDeniedError(
-                f"GitHub MCP write tool '{self._remote_name}' is blocked while github_write_enabled is False"
+                f"GitHub MCP tool '{self._remote_name}' is blocked while github_write_enabled is False"
             )
-        if self._server.read_only and any(kw in lowered_name for kw in _MUTATING_MCP_VERBS):
+        if self._server.read_only and not is_readonly_name:
             raise ToolPermissionDeniedError(
                 f"MCP tool '{self._remote_name}' is blocked because server '{self._server.id}' is read_only"
             )
+        _validate_against_json_schema(
+            validated_input.arguments, self._remote_input_schema, self._remote_name
+        )
 
         result = await self._transport.request(
             "tools/call",

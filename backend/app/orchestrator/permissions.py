@@ -60,6 +60,11 @@ class PermissionEnforcer:
         pending_approval: list[str] = []
 
         for action in requested_actions:
+            if action.startswith("confirm_uncertain_tool:"):
+                if action not in approved:
+                    pending_approval.append(action)
+                continue
+
             if (
                 not self._policy.github_write_enabled
                 and action in _ALWAYS_BLOCKED_WHEN_GITHUB_DISABLED

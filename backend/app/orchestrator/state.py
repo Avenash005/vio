@@ -33,7 +33,14 @@ TERMINAL_STATES: frozenset[TaskState] = frozenset({TaskState.COMPLETED, TaskStat
 
 ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     TaskState.RECEIVED: frozenset(
-        {TaskState.PLANNED, TaskState.QUEUED, TaskState.ASSIGNED, TaskState.BLOCKED, TaskState.CANCELLED}
+        {
+            TaskState.PLANNED,
+            TaskState.QUEUED,
+            TaskState.ASSIGNED,
+            TaskState.BLOCKED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+        }
     ),
     TaskState.PENDING: frozenset(
         {
@@ -42,11 +49,12 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
             TaskState.QUEUED,
             TaskState.ASSIGNED,
             TaskState.BLOCKED,
+            TaskState.FAILED,
             TaskState.CANCELLED,
         }
     ),
     TaskState.PLANNED: frozenset(
-        {TaskState.QUEUED, TaskState.ASSIGNED, TaskState.BLOCKED, TaskState.CANCELLED}
+        {TaskState.QUEUED, TaskState.ASSIGNED, TaskState.BLOCKED, TaskState.FAILED, TaskState.CANCELLED}
     ),
     TaskState.QUEUED: frozenset(
         {
@@ -74,6 +82,7 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     ),
     TaskState.RUNNING: frozenset(
         {
+            TaskState.ASSIGNED,
             TaskState.REVIEW,
             TaskState.TESTING,
             TaskState.APPROVAL,
@@ -88,16 +97,27 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
         }
     ),
     TaskState.RETRYING: frozenset(
-        {TaskState.QUEUED, TaskState.ASSIGNED, TaskState.FAILED, TaskState.CANCELLED}
+        {TaskState.QUEUED, TaskState.ASSIGNED, TaskState.BLOCKED, TaskState.FAILED, TaskState.CANCELLED}
     ),
-    TaskState.PAUSED: frozenset({TaskState.QUEUED, TaskState.ASSIGNED, TaskState.CANCELLED}),
+    TaskState.PAUSED: frozenset(
+        {
+            TaskState.QUEUED,
+            TaskState.ASSIGNED,
+            TaskState.BLOCKED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+            TaskState.WAITING_FOR_APPROVAL,
+        }
+    ),
     TaskState.REVIEW: frozenset(
         {
+            TaskState.ASSIGNED,
             TaskState.TESTING,
             TaskState.APPROVAL,
             TaskState.PUBLISHING,
             TaskState.COMPLETED,
             TaskState.RUNNING,
+            TaskState.BLOCKED,
             TaskState.FAILED,
             TaskState.CANCELLED,
             TaskState.WAITING_FOR_APPROVAL,
@@ -105,18 +125,27 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     ),
     TaskState.TESTING: frozenset(
         {
+            TaskState.ASSIGNED,
             TaskState.REVIEW,
             TaskState.APPROVAL,
             TaskState.PUBLISHING,
             TaskState.COMPLETED,
             TaskState.RUNNING,
+            TaskState.BLOCKED,
             TaskState.FAILED,
             TaskState.CANCELLED,
             TaskState.WAITING_FOR_APPROVAL,
         }
     ),
     TaskState.BLOCKED: frozenset(
-        {TaskState.PENDING, TaskState.PLANNED, TaskState.QUEUED, TaskState.ASSIGNED, TaskState.CANCELLED}
+        {
+            TaskState.PENDING,
+            TaskState.PLANNED,
+            TaskState.QUEUED,
+            TaskState.ASSIGNED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+        }
     ),
     TaskState.APPROVAL: frozenset(
         {
@@ -140,7 +169,7 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
         }
     ),
     TaskState.PUBLISHING: frozenset(
-        {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED}
+        {TaskState.ASSIGNED, TaskState.COMPLETED, TaskState.BLOCKED, TaskState.FAILED, TaskState.CANCELLED}
     ),
     TaskState.FAILED: frozenset(
         {TaskState.RETRYING, TaskState.QUEUED, TaskState.PENDING, TaskState.ASSIGNED, TaskState.CANCELLED}

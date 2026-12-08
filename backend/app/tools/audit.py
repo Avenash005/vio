@@ -11,15 +11,32 @@ from uuid import uuid4
 from app.tools.schemas import ToolAuditEntry
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(sk-[A-Za-z0-9_\-]{12,})"),
-    re.compile(r"(gh[pousr]_[A-Za-z0-9_]{16,})"),
-    re.compile(r"(github_pat_[A-Za-z0-9_]{16,})"),
-    re.compile(r"(AIza[0-9A-Za-z\-_]{20,})"),
-    re.compile(r"(https?://[^:\s/]+:[^@\s/]+@)", re.IGNORECASE),
-    re.compile(r"(Bearer\s+[A-Za-z0-9\-._~+/]+=*)", re.IGNORECASE),
+    re.compile(r"(sk-[A-Za-z0-9_\-]{12,256})"),
+    re.compile(r"(gh[pousr]_[A-Za-z0-9_]{16,256})"),
+    re.compile(r"(github_pat_[A-Za-z0-9_]{16,256})"),
+    re.compile(r"(AIza[0-9A-Za-z\-_]{20,128})"),
+    re.compile(r"((?:AKIA|ASIA)[0-9A-Z]{16})"),
+    re.compile(r"(-----BEGIN [A-Z0-9 ]{1,32}PRIVATE KEY-----[\s\S]{1,8192}?-----END [A-Z0-9 ]{1,32}PRIVATE KEY-----)"),
+    re.compile(r"(-----BEGIN [A-Z0-9 ]{1,32}PRIVATE KEY-----)"),
+    re.compile(r"(\b[a-z][a-z0-9+.-]{1,16}://[^:\s/]{1,128}:[^@\s/]{1,256}@)", re.IGNORECASE),
+    re.compile(r"(Bearer[ \t]+[A-Za-z0-9\-._~+/]{4,512}={0,4})", re.IGNORECASE),
+    re.compile(r"(Basic[ \t]+[A-Za-z0-9+/]{8,512}={0,4})", re.IGNORECASE),
+    re.compile(
+        r"(\b(?:api_key|apikey|secret|password|passwd|access_token|auth_token|private_key)[ \t]*[:=][ \t]*['\"]?[^\s'\";,}{]{6,256})",
+        re.IGNORECASE,
+    ),
 )
 
-_SENSITIVE_KEY_SUBSTRINGS = ("token", "secret", "password", "api_key", "authorization")
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "authorization",
+    "private_key",
+    "credential",
+)
 
 
 def _redact_string(value: str) -> str:
@@ -36,8 +53,13 @@ def sanitize_audit_value(value: Any, key_hint: str = "") -> Any:
     if isinstance(value, str):
         return _redact_string(value)
     if isinstance(value, dict):
-        return {str(k): sanitize_audit_value(v, key_hint=str(k)) for k, v in value.items()}
+        return {
+            _redact_string(str(k)): sanitize_audit_value(v, key_hint=str(k))
+            for k, v in value.items()
+        }
     if isinstance(value, list):
+        return [sanitize_audit_value(v, key_hint=key_hint) for v in value]
+    if isinstance(value, tuple):
         return [sanitize_audit_value(v, key_hint=key_hint) for v in value]
     return value
 

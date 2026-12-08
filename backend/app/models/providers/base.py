@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import random
 import time
 from abc import ABC, abstractmethod
@@ -33,6 +34,10 @@ from app.models.schemas import (
 )
 
 T = TypeVar("T")
+
+GATEWAY_RETRY_BUDGET: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "violet_gateway_retry_budget", default=None
+)
 
 
 def is_loopback_url(url: str) -> bool:
@@ -124,10 +129,12 @@ class BaseModelProvider(ABC):
 
     @staticmethod
     def _sanitize_text(text: str, secret: str | None = None) -> str:
+        from app.tools.audit import _redact_string
+
         sanitized = text
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
-        return sanitized
+        return _redact_string(sanitized)
 
     def _raise_for_status(self, response: httpx.Response, secret: str | None = None) -> None:
         status = response.status_code
@@ -152,7 +159,13 @@ class BaseModelProvider(ABC):
         secret: str | None = None,
     ) -> T:
         """Run an async provider operation with exponential backoff on transient failures."""
-        attempts = 1 + max(0, self.max_retries)
+        budget_override = GATEWAY_RETRY_BUDGET.get()
+        effective_retries = (
+            max(0, min(self.max_retries, budget_override))
+            if budget_override is not None
+            else max(0, self.max_retries)
+        )
+        attempts = 1 + effective_retries
         last_error: ProviderError | None = None
 
         for attempt in range(attempts):

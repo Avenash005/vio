@@ -18,7 +18,7 @@ from app.github.schemas import (
 
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
-_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SSH_REMOTE_RE = re.compile(r"^git@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+(?:\.git)?$")
 
 
@@ -66,6 +66,8 @@ def assert_not_protected_branch(branch_name: str) -> str:
 
 async def run_git(repo_dir: Path, *args: str, timeout: float = 15.0) -> str:
     """Execute a git command safely without shell interpolation."""
+    from app.tools.terminal import _safe_subprocess_env
+
     git_exe = shutil.which("git")
     if git_exe is None:
         raise GitHubEngineError("git executable not found on PATH")
@@ -75,6 +77,7 @@ async def run_git(repo_dir: Path, *args: str, timeout: float = 15.0) -> str:
         "-C",
         str(repo_dir),
         *args,
+        env=_safe_subprocess_env(),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -84,6 +87,10 @@ async def run_git(repo_dir: Path, *args: str, timeout: float = 15.0) -> str:
         proc.kill()
         await proc.communicate()
         raise GitHubEngineError(f"git command timed out after {timeout}s") from exc
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.communicate()
+        raise
 
     if proc.returncode != 0:
         err_msg = err.decode("utf-8", errors="replace").strip()
@@ -93,12 +100,23 @@ async def run_git(repo_dir: Path, *args: str, timeout: float = 15.0) -> str:
 
 
 _SENSITIVE_COMMIT_NAMES = frozenset({".env", "id_rsa", "id_ed25519", ".netrc"})
-_SENSITIVE_COMMIT_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3")
+_SENSITIVE_COMMIT_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".sqlite",
+    ".sqlite3",
+)
 
 
 def _is_sensitive_git_path(rel_path: str) -> bool:
     p = Path(rel_path.strip().replace("\\", "/"))
-    name = p.name.lower()
+    name = p.name.rstrip(". ").split(":", 1)[0].lower()
     if name in _SENSITIVE_COMMIT_NAMES or name.startswith(".env."):
         return True
     return name.endswith(_SENSITIVE_COMMIT_SUFFIXES)
@@ -294,7 +312,7 @@ class GitEngine:
         return (not already_git), current
 
     async def get_remote_url(self, repo_dir: Path, remote: str = "origin") -> str | None:
-        if not _REMOTE_NAME_RE.match(remote):
+        if remote.startswith("-") or not _REMOTE_NAME_RE.match(remote):
             raise GitHubEngineError(f"Invalid remote name '{remote}'")
         try:
             url = (await run_git(repo_dir, "remote", "get-url", remote)).strip()
@@ -305,7 +323,7 @@ class GitEngine:
     async def configure_remote(
         self, repo_dir: Path, *, remote: str = "origin", url: str
     ) -> tuple[str, str]:
-        if not _REMOTE_NAME_RE.match(remote):
+        if remote.startswith("-") or not _REMOTE_NAME_RE.match(remote):
             raise GitHubEngineError(f"Invalid remote name '{remote}'")
         validated_url = validate_remote_url(url)
         existing = await self.get_remote_url(repo_dir, remote)
@@ -318,8 +336,10 @@ class GitEngine:
     async def remote_branch_exists(
         self, repo_dir: Path, remote: str, branch_name: str
     ) -> bool:
+        if remote.startswith("-") or not _REMOTE_NAME_RE.match(remote):
+            raise GitHubEngineError(f"Invalid remote name '{remote}'")
         out = await run_git(
-            repo_dir, "ls-remote", "--heads", remote, f"refs/heads/{branch_name}", timeout=20.0
+            repo_dir, "ls-remote", "--heads", "--", remote, f"refs/heads/{branch_name}", timeout=20.0
         )
         return bool(out.strip())
 
@@ -331,7 +351,7 @@ class GitEngine:
         remote: str = "origin",
         allow_initial_main_push: bool = False,
     ) -> str:
-        if not _REMOTE_NAME_RE.match(remote):
+        if remote.startswith("-") or not _REMOTE_NAME_RE.match(remote):
             raise GitHubEngineError(f"Invalid remote name '{remote}'")
 
         cleaned = normalize_branch_name(branch_name)
@@ -355,5 +375,5 @@ class GitEngine:
             if remote_url:
                 validate_remote_url(remote_url)
 
-        await run_git(repo_dir, "push", "-u", remote, cleaned, timeout=30.0)
+        await run_git(repo_dir, "push", "-u", "--", remote, cleaned, timeout=30.0)
         return cleaned

@@ -44,6 +44,9 @@ def normalize_target_path(raw_path: str) -> str:
 
 def paths_overlap(a: str, b: str) -> bool:
     """Return True if two normalized relative paths are identical or one contains the other."""
+    if os.name == "nt":
+        a = a.lower()
+        b = b.lower()
     if a == "." or b == "." or a == b:
         return True
     return a.startswith(f"{b}/") or b.startswith(f"{a}/")

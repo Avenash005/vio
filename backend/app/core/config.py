@@ -61,7 +61,20 @@ class SecurityPolicyConfig(BaseModel):
     """Baseline permission and approval boundary settings."""
 
     github_write_enabled: bool = False
+    require_api_auth: bool = False
     require_approval_for: list[str] = Field(default_factory=list)
+
+
+class ModelResilienceConfig(BaseModel):
+    """Configurable circuit-breaker, health caching, and bounded retry settings."""
+
+    circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
+    circuit_rate_limit_threshold: int = Field(default=2, ge=1, le=20)
+    circuit_cooldown_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
+    health_cache_ttl_seconds: float = Field(default=15.0, ge=0.0, le=600.0)
+    health_monitor_interval_seconds: float = Field(default=30.0, ge=0.0, le=600.0)
+    gateway_retry_budget: int = Field(default=3, ge=0, le=20)
+    max_attempts_per_request: int = Field(default=4, ge=1, le=20)
 
 
 class YamlAppConfig(BaseModel):
@@ -72,6 +85,7 @@ class YamlAppConfig(BaseModel):
     hardware: HardwareProfileConfig = Field(default_factory=HardwareProfileConfig)
     ollama: OllamaSettingsConfig = Field(default_factory=OllamaSettingsConfig)
     security: SecurityPolicyConfig = Field(default_factory=SecurityPolicyConfig)
+    resilience: ModelResilienceConfig = Field(default_factory=ModelResilienceConfig)
 
 
 class EnvSettings(BaseSettings):
@@ -101,6 +115,7 @@ class EnvSettings(BaseSettings):
     violet_ollama_base_url: str | None = None
     violet_ollama_timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
     violet_api_token: SecretStr | None = None
+    violet_require_api_auth: bool | None = None
 
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
@@ -134,8 +149,10 @@ class AppSettings(BaseModel):
     hardware: HardwareProfileConfig
     ollama: OllamaSettingsConfig
     security: SecurityPolicyConfig
+    resilience: ModelResilienceConfig = Field(default_factory=ModelResilienceConfig)
     configured_secrets: dict[str, bool]
     api_auth_enabled: bool = False
+    api_auth_required: bool = False
 
     @property
     def agents_config_path(self) -> Path:
@@ -221,7 +238,7 @@ def build_app_settings(
     db_path = (
         (env.violet_db_path.resolve() if env.violet_db_path.is_absolute() else (root / env.violet_db_path).resolve())
         if env.violet_db_path is not None
-        else (workspace_dir / "violet_orchestrator.db").resolve()
+        else (workspace_dir.parent / "data" / "violet_orchestrator.db").resolve()
     )
 
     settings_path = config_dir / "settings.yaml"
@@ -257,6 +274,29 @@ def build_app_settings(
         )
     }
 
+    security_cfg = yaml_cfg.security.model_copy()
+    if env.violet_require_api_auth is not None:
+        security_cfg.require_api_auth = env.violet_require_api_auth
+
+    non_loopback_host = env.violet_host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}
+    token_defined = (env.violet_api_token is not None) or ("VIOLET_API_TOKEN" in os.environ)
+    api_auth_enabled = _has_secret_env("VIOLET_API_TOKEN", env)
+    api_auth_required = bool(
+        security_cfg.require_api_auth
+        or non_loopback_host
+        or platform_cfg.environment.strip().lower() == "production"
+        or token_defined
+    )
+    if (
+        non_loopback_host
+        or platform_cfg.environment.strip().lower() == "production"
+        or security_cfg.require_api_auth
+    ) and not api_auth_enabled:
+        raise ValueError(
+            "Security configuration error: VIOLET_API_TOKEN must be configured and non-empty "
+            "when binding non-loopback hosts, running in production, or require_api_auth is enabled."
+        )
+
     return AppSettings(
         project_root=root,
         config_dir=config_dir,
@@ -270,9 +310,11 @@ def build_app_settings(
         orchestrator=orchestrator_cfg,
         hardware=yaml_cfg.hardware,
         ollama=ollama_cfg,
-        security=yaml_cfg.security,
+        security=security_cfg,
+        resilience=yaml_cfg.resilience,
         configured_secrets=configured_secrets,
-        api_auth_enabled=_has_secret_env("VIOLET_API_TOKEN", env),
+        api_auth_enabled=api_auth_enabled,
+        api_auth_required=api_auth_required,
     )
 
 

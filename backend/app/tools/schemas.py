@@ -35,14 +35,15 @@ class ToolListResponse(BaseModel):
 class ToolExecuteRequest(BaseModel):
     """API payload to invoke a registered tool under an agent's permissions."""
 
-    agent_id: str = Field(min_length=1)
+    agent_id: str = Field(min_length=1, max_length=80)
     arguments: dict[str, Any] = Field(default_factory=dict)
-    task_id: str | None = None
-    project_id: str | None = None
-    project_repo_root: str | None = None
-    approved_actions: list[str] = Field(default_factory=list)
+    task_id: str | None = Field(default=None, max_length=80)
+    project_id: str | None = Field(default=None, max_length=80)
+    project_repo_root: str | None = Field(default=None, max_length=500)
+    approved_actions: list[str] = Field(default_factory=list, max_length=32)
+    approval_id: str | None = Field(default=None, max_length=80)
     timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
-    working_dir: str | None = None
+    working_dir: str | None = Field(default=None, max_length=500)
 
 
 class ToolExecutionContext(BaseModel):

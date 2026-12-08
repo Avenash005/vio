@@ -11,6 +11,7 @@ class Migration:
     version: int
     name: str
     sql: str
+    rollback_sql: str = ""
 
 
 MIGRATIONS: tuple[Migration, ...] = (
@@ -286,6 +287,146 @@ MIGRATIONS: tuple[Migration, ...] = (
             ON error_retries(task_id, attempt);
         """,
     ),
+    Migration(
+        version=4,
+        name="persistent_message_bus",
+        sql="""
+        CREATE TABLE IF NOT EXISTS agent_messages (
+            id TEXT PRIMARY KEY,
+            from_agent_id TEXT NOT NULL,
+            to_agent_id TEXT NOT NULL,
+            task_id TEXT,
+            context_id TEXT,
+            message_type TEXT NOT NULL,
+            content TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            idempotency_key TEXT,
+            delivery_status TEXT NOT NULL DEFAULT 'delivered',
+            read_flag INTEGER NOT NULL DEFAULT 0,
+            read_by_json TEXT NOT NULL DEFAULT '[]',
+            acked_by_json TEXT NOT NULL DEFAULT '[]',
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL,
+            acked_at_utc TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_recipient
+            ON agent_messages(to_agent_id, created_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_task
+            ON agent_messages(task_id, created_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_agent_messages_context
+            ON agent_messages(context_id, created_at_utc);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_messages_idem
+            ON agent_messages(idempotency_key) WHERE idempotency_key IS NOT NULL;
+        """,
+        rollback_sql="""
+        DROP INDEX IF EXISTS idx_agent_messages_idem;
+        DROP INDEX IF EXISTS idx_agent_messages_context;
+        DROP INDEX IF EXISTS idx_agent_messages_task;
+        DROP INDEX IF EXISTS idx_agent_messages_recipient;
+        DROP TABLE IF EXISTS agent_messages;
+        """,
+    ),
+    Migration(
+        version=5,
+        name="persistent_tool_executions",
+        sql="""
+        CREATE TABLE IF NOT EXISTS tool_executions (
+            execution_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            tool_id TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT 'static',
+            iteration INTEGER NOT NULL DEFAULT 0,
+            step_index INTEGER NOT NULL DEFAULT 0,
+            non_idempotent INTEGER NOT NULL DEFAULT 0,
+            external_side_effect INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'started',
+            arguments_json TEXT NOT NULL DEFAULT '{}',
+            output_json TEXT,
+            audit_id TEXT,
+            error TEXT,
+            started_at_utc TEXT NOT NULL,
+            completed_at_utc TEXT,
+            updated_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tool_executions_task_id
+            ON tool_executions(task_id, started_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_tool_executions_status
+            ON tool_executions(task_id, status);
+        """,
+        rollback_sql="""
+        DROP INDEX IF EXISTS idx_tool_executions_status;
+        DROP INDEX IF EXISTS idx_tool_executions_task_id;
+        DROP TABLE IF EXISTS tool_executions;
+        """,
+    ),
+    Migration(
+        version=6,
+        name="deep_code_reviews",
+        sql="""
+        CREATE TABLE IF NOT EXISTS review_reports (
+            review_id TEXT PRIMARY KEY,
+            task_id TEXT,
+            conversation_id TEXT,
+            project_id TEXT,
+            reviewer_agent_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            workspace_root TEXT,
+            fingerprint TEXT,
+            inspected_files_json TEXT NOT NULL DEFAULT '[]',
+            skipped_files_json TEXT NOT NULL DEFAULT '[]',
+            checks_json TEXT NOT NULL DEFAULT '[]',
+            model_id TEXT,
+            provider_id TEXT,
+            summary TEXT NOT NULL DEFAULT '',
+            report_json TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_reports_task
+            ON review_reports(task_id, created_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_review_reports_project
+            ON review_reports(project_id, created_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_review_reports_conv
+            ON review_reports(conversation_id, created_at_utc);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_review_reports_fingerprint
+            ON review_reports(fingerprint) WHERE fingerprint IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS review_findings (
+            id TEXT PRIMARY KEY,
+            review_id TEXT NOT NULL,
+            finding_id TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            category TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            technical_reasoning TEXT NOT NULL,
+            reproduction TEXT NOT NULL,
+            remediation TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            source TEXT NOT NULL,
+            evidence_excerpt TEXT NOT NULL DEFAULT '',
+            created_at_utc TEXT NOT NULL,
+            FOREIGN KEY (review_id) REFERENCES review_reports(review_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_findings_review
+            ON review_findings(review_id, severity);
+        CREATE INDEX IF NOT EXISTS idx_review_findings_file
+            ON review_findings(file_path, start_line);
+        """,
+        rollback_sql="""
+        DROP INDEX IF EXISTS idx_review_findings_file;
+        DROP INDEX IF EXISTS idx_review_findings_review;
+        DROP TABLE IF EXISTS review_findings;
+        DROP INDEX IF EXISTS idx_review_reports_fingerprint;
+        DROP INDEX IF EXISTS idx_review_reports_conv;
+        DROP INDEX IF EXISTS idx_review_reports_project;
+        DROP INDEX IF EXISTS idx_review_reports_task;
+        DROP TABLE IF EXISTS review_reports;
+        """,
+    ),
 )
 
 
@@ -338,3 +479,36 @@ def apply_migrations(conn: sqlite3.Connection) -> list[int]:
         newly_applied.append(migration.version)
 
     return newly_applied
+
+
+def rollback_migrations(conn: sqlite3.Connection, target_version: int) -> list[int]:
+    """Roll back applied migrations strictly above target_version in reverse atomic order."""
+    if target_version < 0:
+        raise ValueError("target_version must be >= 0")
+    row_check = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone()
+    if row_check is None:
+        return []
+    applied = {
+        int(r[0]) for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    by_version = {m.version: m for m in MIGRATIONS}
+    rolled_back: list[int] = []
+
+    target_versions = [v for v in sorted(applied, reverse=True) if v > target_version]
+    for version in target_versions:
+        migration = by_version.get(version)
+        if migration is None or not migration.rollback_sql.strip():
+            raise ValueError(f"Migration version {version} has no rollback SQL defined")
+
+    for version in target_versions:
+        migration = by_version[version]
+        statements = _split_sql_statements(migration.rollback_sql)
+        with conn:
+            for stmt in statements:
+                conn.execute(stmt)
+            conn.execute("DELETE FROM schema_migrations WHERE version = ?", (version,))
+        rolled_back.append(version)
+
+    return rolled_back

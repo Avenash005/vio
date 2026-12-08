@@ -28,6 +28,10 @@ logs/*.jsonl
 # Workspace isolation / runtime artifacts
 workspace/*
 !workspace/.gitkeep
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
 
 # Frontend (future phases)
 frontend/node_modules/

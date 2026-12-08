@@ -30,8 +30,8 @@ router = APIRouter(prefix="/command", tags=["command"])
 
 class ProjectCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    description: str = ""
-    repo_path: str = ""
+    description: str = Field(default="", max_length=4000)
+    repo_path: str = Field(default="", max_length=500)
 
 
 class ProjectListResponse(BaseModel):
@@ -57,8 +57,8 @@ class ConversationDetailResponse(BaseModel):
 
 
 class SendCommandMessageRequest(BaseModel):
-    content: str = Field(min_length=1)
-    target_agent_id: str = Field(default="coordinator", min_length=1)
+    content: str = Field(min_length=1, max_length=32000)
+    target_agent_id: str = Field(default="coordinator", min_length=1, max_length=80)
     create_tasks: bool = True
 
 
@@ -82,16 +82,19 @@ async def create_project(
     settings: AppSettings = Depends(get_app_settings),
 ) -> ProjectRecord:
     raw_repo = request.repo_path.strip()
-    if raw_repo and ".." in Path(raw_repo).parts:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="repo_path cannot contain '..'",
-        )
+    if raw_repo:
+        if ".." in Path(raw_repo).parts or (
+            len(raw_repo) >= 2 and raw_repo[1] == ":" and not Path(raw_repo).is_absolute()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="repo_path cannot contain '..' or drive-relative prefixes",
+            )
     if raw_repo and Path(raw_repo).is_absolute():
         resolved = Path(raw_repo).resolve()
         root = settings.project_root.resolve()
         ws = settings.workspace_dir.resolve()
-        if not (resolved.is_relative_to(root) or resolved.is_relative_to(ws) or resolved.is_relative_to(ws.parent)):
+        if not (resolved.is_relative_to(root) or resolved.is_relative_to(ws)):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="repo_path must remain inside permitted workspace or repository root",

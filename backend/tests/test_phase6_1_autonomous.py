@@ -431,6 +431,7 @@ async def test_persistent_project_workspace_isolation_and_permissions(
         violet_log_dir=tmp_path / "logs",
     )
     settings = build_app_settings(project_root=project_root, env_settings=env)
+    settings.project_root = repo_a
     agents = AgentRegistry.from_yaml(settings.agents_config_path)
     creds = CredentialResolver(env)
     reg = build_default_tool_registry(settings, creds)

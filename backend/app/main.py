@@ -85,7 +85,10 @@ def create_app(
         model_registry=resolved_models,
         settings=resolved_settings,
         ollama_client=resolved_ollama,
+        circuit_breakers=resolved_provider_manager.circuit_breakers,
     )
+    if resolved_router._circuit_breakers is None:
+        resolved_router.set_circuit_breakers(resolved_provider_manager.circuit_breakers)
     resolved_command_store = command_store or CommandSpaceStore(resolved_settings.db_path)
     resolved_gateway = model_gateway or ModelGateway(
         model_registry=resolved_models,
@@ -111,7 +114,10 @@ def create_app(
     )
 
     context_store = SharedContextStore(command_store=resolved_command_store)
-    message_bus = MessageBus(agent_registry=resolved_agents)
+    message_bus = MessageBus(
+        agent_registry=resolved_agents,
+        command_store=resolved_command_store,
+    )
     log_store = ExecutionLogStore(command_store=resolved_command_store)
     worktree_manager = WorktreeManager(
         repo_root=resolved_settings.project_root,
@@ -138,6 +144,7 @@ def create_app(
         tool_registry=resolved_tool_registry,
         tool_executor=resolved_tool_executor,
         command_store=resolved_command_store,
+        workspace_dir=resolved_settings.workspace_dir,
     )
     resolved_scheduler = task_scheduler or TaskScheduler(
         settings=resolved_settings,
@@ -174,9 +181,11 @@ def create_app(
         )
         await resolved_mcp_manager.discover_server("violet_builtin")
         await resolved_scheduler.start()
+        resolved_provider_manager.start_health_monitor()
         try:
             yield
         finally:
+            await resolved_provider_manager.stop_health_monitor()
             await resolved_scheduler.stop()
             await resolved_provider_manager.aclose()
             resolved_command_store.close()
@@ -188,6 +197,62 @@ def create_app(
         description="Multi-model, multi-agent AI engineering platform by Violet Star.",
         lifespan=lifespan,
     )
+    _MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB request payload limit
+
+    @app.middleware("http")
+    async def request_size_limit_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        content_len = request.headers.get("content-length")
+        if content_len:
+            try:
+                if int(content_len) > _MAX_HTTP_BODY_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request payload exceeds maximum allowed size (4 MiB)"},
+                    )
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+        if request.method in ("POST", "PUT", "PATCH"):
+            body = await request.body()
+            if len(body) > _MAX_HTTP_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request payload exceeds maximum allowed size (4 MiB)"},
+                )
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def api_token_auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+        expected_token = resolved_credentials.get_secret("VIOLET_API_TOKEN")
+        auth_required = bool(
+            resolved_settings.api_auth_required
+            or resolved_settings.security.require_api_auth
+            or resolved_settings.host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}
+            or resolved_settings.platform.environment.strip().lower() == "production"
+            or expected_token is not None
+        )
+        if (
+            auth_required
+            and request.method != "OPTIONS"
+            and request.url.path.startswith("/api/v1")
+            and request.url.path != "/api/v1/health"
+        ):
+            if not expected_token:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: API authentication required but token is unconfigured"},
+                )
+            auth_hdr = request.headers.get("authorization", "")
+            bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            alt_hdr = request.headers.get("x-violet-token", "").strip()
+            candidate = bearer or alt_hdr
+            if not candidate or not hmac.compare_digest(candidate, expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: invalid or missing API token"},
+                )
+        return await call_next(request)
+
+    # Register CORSMiddleware AFTER HTTP middlewares so it runs outermost (handling OPTIONS preflight and 401/413 headers).
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -200,21 +265,6 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    @app.middleware("http")
-    async def api_token_auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
-        expected_token = resolved_credentials.get_secret("VIOLET_API_TOKEN")
-        if expected_token and request.url.path.startswith("/api/v1") and request.url.path != "/api/v1/health":
-            auth_hdr = request.headers.get("authorization", "")
-            bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            alt_hdr = request.headers.get("x-violet-token", "").strip()
-            candidate = bearer or alt_hdr
-            if not candidate or not hmac.compare_digest(candidate, expected_token):
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "Unauthorized: invalid or missing API token"},
-                )
-        return await call_next(request)
 
     app.state.settings = resolved_settings
     app.state.agent_registry = resolved_agents
@@ -235,6 +285,7 @@ def create_app(
     app.state.task_scheduler = resolved_scheduler
     app.state.command_store = resolved_command_store
     app.state.coordinator = resolved_coordinator
+    app.state.review_pipeline = agent_runtime.review_pipeline
 
     app.include_router(health_router)
     app.include_router(api_v1_router)

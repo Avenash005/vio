@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,6 +71,58 @@ def _classify_failure(exc: BaseException | str) -> str:
     return "agent_crash"
 
 
+_INACTIVE_DEDUP_STATES: frozenset[TaskState] = TERMINAL_STATES | frozenset(
+    {TaskState.FAILED, TaskState.BLOCKED}
+)
+
+
+def _normalize_fingerprint_text(value: str) -> str:
+    return " ".join(value.split()).strip().lower()
+
+
+def compute_task_fingerprint(
+    *,
+    title: str,
+    description: str,
+    assigned_agent_id: str,
+    context_id: str,
+    project_id: str | None,
+    conversation_id: str | None,
+    parent_task_id: str | None,
+    target_paths: list[str],
+    dependencies: list[str],
+    requested_actions: list[str],
+    tool_calls: list[Any],
+    post_completion_state: str,
+    remediation_attempt: int,
+) -> str:
+    """Compute a deterministic normalized fingerprint for active-task deduplication."""
+    payload = {
+        "title": _normalize_fingerprint_text(title),
+        "description": _normalize_fingerprint_text(description),
+        "assigned_agent_id": assigned_agent_id.strip(),
+        "context_id": context_id.strip(),
+        "project_id": project_id or "",
+        "conversation_id": conversation_id or "",
+        "parent_task_id": parent_task_id or "",
+        "target_paths": sorted(normalize_target_path(p) for p in target_paths),
+        "dependencies": sorted(dependencies),
+        "requested_actions": sorted(requested_actions),
+        "tool_calls": [
+            {
+                "tool_id": tc.tool_id if hasattr(tc, "tool_id") else tc.get("tool_id"),
+                "arguments": tc.arguments if hasattr(tc, "arguments") else tc.get("arguments", {}),
+            }
+            for tc in tool_calls
+        ],
+        "post_completion_state": post_completion_state,
+        "remediation_attempt": remediation_attempt,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return f"fp:{digest}"
+
+
 class TaskScheduler:
     """Manages task lifecycle, dependencies, priority queuing, and 5 concurrent slots."""
 
@@ -106,6 +160,7 @@ class TaskScheduler:
         self._retry_timers: set[asyncio.Task[None]] = set()
         self._tasks: dict[str, TaskRecord] = {}
         self._lock = asyncio.Lock()
+        self._dispatch_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._running = False
@@ -130,9 +185,14 @@ class TaskScheduler:
         self._on_conversation_idle = callback
 
     async def start(self) -> None:
-        """Hydrate persisted context, assignments, and tasks, recover interrupted work, and start loop."""
+        """Hydrate persisted context, messages, assignments, and tasks, recover interrupted work, and start loop."""
         await self._context.hydrate()
+        await self._messages.hydrate()
         recovered_tasks: list[TaskRecord] = []
+        dangling_blocked_tasks: list[tuple[TaskRecord, list[str]]] = []
+        cycle_failed_tasks: list[tuple[TaskRecord, list[str]]] = []
+        upstream_blocked_tasks: list[TaskRecord] = []
+        preserved_approval_tasks: list[TaskRecord] = []
         active_task_ids: set[str] = set()
 
         if self._command_store is not None:
@@ -151,24 +211,269 @@ class TaskScheduler:
                         status.allow_model_fallback = item.allow_model_fallback
 
             persisted = await self._command_store.list_all_persisted_tasks()
-            async with self._lock:
-                for raw_task in persisted:
-                    try:
-                        rec = TaskRecord.model_validate(raw_task)
-                    except Exception:
+        else:
+            persisted = []
+
+        async with self._lock:
+            # Ensure fresh slot accounting and baseline agent status on startup
+            for slot in self._slots:
+                slot.busy = False
+                slot.task_id = None
+                slot.agent_id = None
+                slot.started_at_utc = None
+            for status in self._agent_statuses.values():
+                if status.state == "running":
+                    status.state = "idle"
+                    status.current_task_id = None
+
+            for raw_task in persisted:
+                try:
+                    rec = TaskRecord.model_validate(raw_task)
+                except Exception:
+                    continue
+                if rec.id not in self._tasks:
+                    if not rec.task_fingerprint:
+                        rec.task_fingerprint = self._compute_record_fingerprint(rec)
+                    self._tasks[rec.id] = rec
+
+            # 1. Recover interrupted active execution states (preserving WAITING_FOR_APPROVAL & completed tasks)
+            for rec in self._tasks.values():
+                if rec.state in TERMINAL_STATES:
+                    continue
+                if rec.state in (TaskState.WAITING_FOR_APPROVAL, TaskState.APPROVAL):
+                    rec.slot_id = None
+                    preserved_approval_tasks.append(rec.model_copy())
+                    self._set_agent_state_unlocked(
+                        rec.assigned_agent_id,
+                        state="waiting_for_approval",
+                        current_task_id=rec.id,
+                    )
+                    continue
+
+                prev_state = rec.state
+                is_interrupted_stage = rec.state in (
+                    TaskState.RUNNING,
+                    TaskState.RETRYING,
+                    TaskState.PUBLISHING,
+                )
+                if rec.state in (TaskState.TESTING, TaskState.REVIEW):
+                    intentional_hold = (
+                        rec.post_completion_state == rec.state.value
+                        and rec.completed_at_utc is not None
+                        and rec.slot_id is None
+                    )
+                    is_interrupted_stage = not intentional_hold
+
+                if is_interrupted_stage:
+                    self._transition_unlocked(rec, TaskState.ASSIGNED)
+                    rec.slot_id = None
+                    rec.started_at_utc = None
+                    if not rec.error:
+                        rec.error = (
+                            f"Recovered from interrupted {prev_state.value} state after restart"
+                        )
+                    recovered_tasks.append(rec.model_copy())
+
+            # 2. Validate dependency graph on startup: dangling references -> BLOCKED
+            for rec in self._tasks.values():
+                if rec.state in TERMINAL_STATES or rec.state in (
+                    TaskState.WAITING_FOR_APPROVAL,
+                    TaskState.APPROVAL,
+                    TaskState.FAILED,
+                    TaskState.BLOCKED,
+                ):
+                    continue
+                missing = [dep_id for dep_id in rec.dependencies if dep_id not in self._tasks]
+                if missing:
+                    self._transition_unlocked(rec, TaskState.BLOCKED)
+                    rec.slot_id = None
+                    rec.failure_category = "dependency_failed"
+                    rec.error = (
+                        f"Blocked due to missing/dangling dependency task(s): {', '.join(missing)}"
+                    )
+                    dangling_blocked_tasks.append((rec.model_copy(), missing))
+
+            # 3. Validate dependency graph on startup: cycle detection via 3-color DFS -> FAILED
+            color: dict[str, int] = {}
+            dfs_stack: list[str] = []
+            cycle_paths: dict[str, list[str]] = {}
+
+            def _visit_deps(tid: str) -> None:
+                color[tid] = 1
+                dfs_stack.append(tid)
+                node = self._tasks.get(tid)
+                if node is not None and node.state not in TERMINAL_STATES:
+                    for dep_id in node.dependencies:
+                        dep = self._tasks.get(dep_id)
+                        if dep is None or dep.state in TERMINAL_STATES:
+                            continue
+                        dep_c = color.get(dep_id, 0)
+                        if dep_c == 1:
+                            idx = dfs_stack.index(dep_id)
+                            cycle = [*dfs_stack[idx:], dep_id]
+                            for member_id in dfs_stack[idx:]:
+                                cycle_paths.setdefault(member_id, cycle)
+                        elif dep_c == 0:
+                            _visit_deps(dep_id)
+                dfs_stack.pop()
+                color[tid] = 2
+
+            for tid, node in self._tasks.items():
+                if node.state not in TERMINAL_STATES and color.get(tid, 0) == 0:
+                    _visit_deps(tid)
+
+            for member_id, cycle in cycle_paths.items():
+                node = self._tasks.get(member_id)
+                if node is None or node.state in TERMINAL_STATES or node.state == TaskState.FAILED:
+                    continue
+                if node.state in (TaskState.WAITING_FOR_APPROVAL, TaskState.APPROVAL):
+                    continue
+                self._transition_unlocked(node, TaskState.FAILED)
+                node.slot_id = None
+                node.failure_category = "dependency_cycle"
+                node.error = f"Detected dependency cycle on startup: {' -> '.join(cycle)}"
+                node.completed_at_utc = _utc_now()
+                cycle_failed_tasks.append((node.model_copy(), cycle))
+
+            # 4. Fixed-point propagation of failed/cancelled/blocked upstream dependencies
+            while True:
+                changed = False
+                for rec in self._tasks.values():
+                    if rec.state not in (
+                        TaskState.RECEIVED,
+                        TaskState.PENDING,
+                        TaskState.PLANNED,
+                        TaskState.QUEUED,
+                        TaskState.ASSIGNED,
+                    ):
                         continue
-                    if rec.id not in self._tasks:
-                        # Recover interrupted RUNNING/RETRYING/PUBLISHING tasks safely on restart
-                        if rec.state in (TaskState.RUNNING, TaskState.RETRYING, TaskState.PUBLISHING):
-                            rec.state = TaskState.ASSIGNED
-                            rec.slot_id = None
-                            rec.updated_at_utc = _utc_now()
-                            if not rec.error:
-                                rec.error = "Recovered from interrupted execution after restart"
-                            recovered_tasks.append(rec.model_copy())
-                        self._tasks[rec.id] = rec
-                        if rec.state not in TERMINAL_STATES:
-                            active_task_ids.add(rec.id)
+                    if self._check_dependencies_unlocked(rec) == "failed":
+                        self._transition_unlocked(rec, TaskState.BLOCKED)
+                        rec.slot_id = None
+                        rec.failure_category = "dependency_failed"
+                        rec.error = (
+                            "Blocked because an upstream dependency failed, was cancelled, or was invalid"
+                        )
+                        upstream_blocked_tasks.append(rec.model_copy())
+                        changed = True
+                if not changed:
+                    break
+
+            recovered_by_id = {t.id for t in recovered_tasks}
+            invalidated_ids = (
+                {t.id for t, _ in dangling_blocked_tasks}
+                | {t.id for t, _ in cycle_failed_tasks}
+                | {t.id for t in upstream_blocked_tasks}
+            )
+            recovered_tasks = [t for t in recovered_tasks if t.id not in invalidated_ids]
+            for tid, rec in self._tasks.items():
+                if rec.state not in (TERMINAL_STATES | {TaskState.FAILED, TaskState.BLOCKED}):
+                    active_task_ids.add(tid)
+
+        # 1.5 Quarantine tasks with interrupted uncertain tool/command executions BEFORE dispatch
+        uncertain_quarantined_tasks: list[TaskRecord] = []
+        if self._command_store is not None:
+            candidate_ids = [
+                rec.id
+                for rec in self._tasks.values()
+                if rec.state
+                not in (TERMINAL_STATES | {TaskState.FAILED, TaskState.BLOCKED, TaskState.CANCELLED})
+            ]
+            for tid in candidate_ids:
+                live_snap = await self.get_task(tid)
+                if live_snap is None:
+                    continue
+                exec_rows = await self._command_store.list_tool_executions(task_id=tid)
+                unconfirmed = [
+                    row
+                    for row in exec_rows
+                    if row.get("external_side_effect")
+                    and row.get("status") in ("started", "uncertain")
+                    and f"confirm_uncertain_tool:{row['execution_id']}"
+                    not in live_snap.approved_actions
+                ]
+                if not unconfirmed:
+                    continue
+                reasons: list[str] = []
+                actions_to_add: list[str] = []
+                for row in unconfirmed:
+                    eid = row["execution_id"]
+                    actions_to_add.append(f"confirm_uncertain_tool:{eid}")
+                    cmd = (row.get("arguments") or {}).get("command")
+                    desc = (
+                        f"{row['tool_id']} (`{cmd}`)"
+                        if row["tool_id"] == "terminal.run" and cmd
+                        else row["tool_id"]
+                    )
+                    reason_item = (
+                        f"Interrupted execution {eid} of {desc} left outcome uncertain "
+                        "(never assumed failed); verify side effects and approve reconciliation."
+                    )
+                    reasons.append(reason_item)
+                    if row.get("status") == "started":
+                        await self._command_store.fail_tool_execution(
+                            eid, error=reason_item, status="uncertain"
+                        )
+                joined_reason = "; ".join(reasons)
+                async with self._lock:
+                    live = self._tasks.get(tid)
+                    if live is not None and live.state not in (
+                        TERMINAL_STATES | {TaskState.FAILED, TaskState.BLOCKED}
+                    ):
+                        for act in actions_to_add:
+                            if act not in live.requested_actions:
+                                live.requested_actions.append(act)
+                        if live.state not in (TaskState.WAITING_FOR_APPROVAL, TaskState.APPROVAL):
+                            self._transition_unlocked(live, TaskState.WAITING_FOR_APPROVAL)
+                        live.slot_id = None
+                        live.approval_reason = joined_reason
+                        self._set_agent_state_unlocked(
+                            live.assigned_agent_id,
+                            state="waiting_for_approval",
+                            current_task_id=live.id,
+                        )
+                        snap = live.model_copy()
+                        uncertain_quarantined_tasks.append(snap)
+                        preserved_approval_tasks = [
+                            p for p in preserved_approval_tasks if p.id != tid
+                        ]
+                        preserved_approval_tasks.append(snap)
+                        recovered_tasks = [r for r in recovered_tasks if r.id != tid]
+                        active_task_ids.add(tid)
+
+        # Ensure preserved WAITING_FOR_APPROVAL tasks retain pending approval records in SQLite
+        if self._command_store is not None:
+            for rec in preserved_approval_tasks:
+                try:
+                    existing_pending = await self._command_store.list_approval_records(
+                        task_id=rec.id, status="pending", limit=5
+                    )
+                    if not existing_pending:
+                        action = (
+                            rec.requested_actions[-1]
+                            if rec.requested_actions
+                            else "manual_approval"
+                        )
+                        await self._command_store.create_approval_record(
+                            task_id=rec.id,
+                            action=action,
+                            requested_by=rec.assigned_agent_id,
+                            metadata={
+                                "reason": rec.approval_reason or "Preserved pending approval across restart"
+                            },
+                        )
+                except Exception:
+                    pass
+
+        for rec in uncertain_quarantined_tasks:
+            await self._persist_task(rec)
+            await self._logs.record(
+                task_id=rec.id,
+                agent_id=rec.assigned_agent_id,
+                level="WARNING",
+                event="task_quarantined_uncertain",
+                detail=rec.approval_reason or "Quarantined interrupted uncertain execution",
+            )
 
         for rec in recovered_tasks:
             await self._persist_task(rec)
@@ -178,6 +483,36 @@ class TaskScheduler:
                 level="WARNING",
                 event="task_recovered",
                 detail=f"Recovered interrupted task '{rec.title}' back to ASSIGNED on startup",
+            )
+
+        for rec, missing in dangling_blocked_tasks:
+            await self._persist_task(rec)
+            await self._logs.record(
+                task_id=rec.id,
+                agent_id=rec.assigned_agent_id,
+                level="ERROR",
+                event="dependency_orphaned",
+                detail=f"Dangling dependency references on startup: {', '.join(missing)}",
+            )
+
+        for rec, cycle in cycle_failed_tasks:
+            await self._persist_task(rec)
+            await self._logs.record(
+                task_id=rec.id,
+                agent_id=rec.assigned_agent_id,
+                level="ERROR",
+                event="dependency_cycle_detected",
+                detail=f"Dependency cycle detected on startup: {' -> '.join(cycle)}",
+            )
+
+        for rec in upstream_blocked_tasks:
+            await self._persist_task(rec)
+            await self._logs.record(
+                task_id=rec.id,
+                agent_id=rec.assigned_agent_id,
+                level="WARNING",
+                event="task_blocked",
+                detail=rec.error or "Blocked by failed upstream dependency on startup",
             )
 
         await self._worktrees.cleanup_orphaned_worktrees(active_task_ids)
@@ -377,10 +712,18 @@ class TaskScheduler:
             return (self._settings.workspace_dir / "projects" / project_id).resolve()
         if raw == ".":
             return self._settings.project_root.resolve()
+        if len(raw) >= 2 and raw[1] == ":" and not Path(raw).is_absolute():
+            return None
         candidate = Path(raw)
         if candidate.is_absolute():
-            return candidate.resolve()
-        return (self._settings.project_root / candidate).resolve()
+            resolved = candidate.resolve()
+        else:
+            resolved = (self._settings.project_root / candidate).resolve()
+        default_root = self._settings.project_root.resolve()
+        workspace_dir = self._settings.workspace_dir.resolve()
+        if not (resolved.is_relative_to(default_root) or resolved.is_relative_to(workspace_dir)):
+            return None
+        return resolved
 
     async def cleanup_project_workspace(self, project_id: str) -> bool:
         proj_repo = await self._resolve_project_repo_root(project_id)
@@ -388,17 +731,65 @@ class TaskScheduler:
             project_id, project_repo_root=proj_repo
         )
 
+    @staticmethod
+    def _compute_record_fingerprint(rec: TaskRecord) -> str:
+        return compute_task_fingerprint(
+            title=rec.title,
+            description=rec.description,
+            assigned_agent_id=rec.assigned_agent_id,
+            context_id=rec.context_id,
+            project_id=rec.project_id,
+            conversation_id=rec.conversation_id,
+            parent_task_id=rec.parent_task_id,
+            target_paths=list(rec.target_paths),
+            dependencies=list(rec.dependencies),
+            requested_actions=list(rec.requested_actions),
+            tool_calls=list(rec.tool_calls),
+            post_completion_state=rec.post_completion_state,
+            remediation_attempt=rec.remediation_attempt,
+        )
+
     async def submit_task(
         self, request: TaskCreateRequest, *, _wake: bool = True
     ) -> TaskRecord:
-        """Validate, deduplicate by idempotency_key, register, and enqueue a new task."""
+        """Validate, deduplicate by key or active fingerprint, register, and enqueue a new task."""
         agent = self._agent_registry.get_agent(request.assigned_agent_id)
         if agent is None:
             raise ValueError(f"Unknown agent '{request.assigned_agent_id}'")
 
         normalized_paths = [normalize_target_path(p) for p in request.target_paths]
+        if request.project_repo_root:
+            raw_rr = request.project_repo_root.strip()
+            if len(raw_rr) >= 2 and raw_rr[1] == ":" and not Path(raw_rr).is_absolute():
+                raise ValueError(f"Drive-relative project_repo_root is forbidden: '{request.project_repo_root}'")
+            cand_rr = Path(raw_rr).resolve()
+            default_rr = self._settings.project_root.resolve()
+            ws_rr = self._settings.workspace_dir.resolve()
+            if (
+                cand_rr == cand_rr.parent
+                or str(cand_rr).lower().startswith(("c:\\windows", "/etc", "/usr", "/bin"))
+                or not (cand_rr.is_relative_to(default_rr) or cand_rr.is_relative_to(ws_rr))
+            ):
+                raise ValueError(
+                    f"project_repo_root '{request.project_repo_root}' is outside permitted boundaries"
+                )
+        fingerprint = compute_task_fingerprint(
+            title=request.title,
+            description=request.description,
+            assigned_agent_id=agent.id,
+            context_id=request.context_id,
+            project_id=request.project_id,
+            conversation_id=request.conversation_id,
+            parent_task_id=request.parent_task_id,
+            target_paths=normalized_paths,
+            dependencies=list(request.dependencies),
+            requested_actions=list(request.requested_actions),
+            tool_calls=list(request.tool_calls),
+            post_completion_state=request.post_completion_state,
+            remediation_attempt=request.remediation_attempt,
+        )
 
-        # Idempotent duplicate detection by idempotency_key
+        # 1. Explicit idempotent duplicate detection by idempotency_key (covers all states)
         if request.idempotency_key:
             async with self._lock:
                 for existing in self._tasks.values():
@@ -417,86 +808,113 @@ class TaskScheduler:
                     except Exception:
                         pass
 
+        # 2. Active task duplicate prevention using normalized task fingerprint (unless opted out)
+        dedup_hit: TaskRecord | None = None
         async with self._lock:
-            for dep_id in request.dependencies:
-                if dep_id not in self._tasks:
-                    raise ValueError(f"Unknown dependency task_id '{dep_id}'")
-            if len(set(request.dependencies)) != len(request.dependencies):
-                raise ValueError("Duplicate dependency task IDs are not permitted")
+            if not request.allow_duplicate:
+                for existing in self._tasks.values():
+                    if existing.state in _INACTIVE_DEDUP_STATES:
+                        continue
+                    existing_fp = existing.task_fingerprint or self._compute_record_fingerprint(
+                        existing
+                    )
+                    if existing_fp == fingerprint:
+                        dedup_hit = existing.model_copy()
+                        break
 
-            perm_result = self._permissions.evaluate(agent, request.requested_actions)
+            if dedup_hit is None:
+                for dep_id in request.dependencies:
+                    if dep_id not in self._tasks:
+                        raise ValueError(f"Unknown dependency task_id '{dep_id}'")
+                if len(set(request.dependencies)) != len(request.dependencies):
+                    raise ValueError("Duplicate dependency task IDs are not permitted")
 
-            now = _utc_now()
-            task_id = f"task-{uuid4().hex[:10]}"
-            task = TaskRecord(
-                id=task_id,
-                title=request.title,
-                description=request.description,
-                assigned_agent_id=agent.id,
-                priority=request.priority,
-                complexity=request.complexity,
-                required_capabilities=list(request.required_capabilities),
-                requested_actions=list(request.requested_actions),
-                target_paths=normalized_paths,
-                dependencies=list(request.dependencies),
-                tool_calls=list(request.tool_calls),
-                context_id=request.context_id,
-                conversation_id=request.conversation_id,
-                project_id=request.project_id,
-                require_worktree=request.require_worktree,
-                timeout_seconds=request.timeout_seconds
-                or float(self._settings.orchestrator.default_timeout_seconds),
-                max_retries=(
-                    request.max_retries
-                    if request.max_retries is not None
-                    else self._settings.orchestrator.max_retries
-                ),
-                prefer_local=request.prefer_local,
-                allow_cloud=request.allow_cloud,
-                preferred_model_id=request.preferred_model_id or agent.model_profile_id,
-                allow_model_fallback=(
-                    request.allow_model_fallback
-                    if request.allow_model_fallback is not None
-                    else agent.allow_model_fallback
-                ),
-                max_tool_iterations=(
-                    request.max_tool_iterations
-                    if request.max_tool_iterations is not None
-                    else self._settings.orchestrator.max_tool_iterations
-                ),
-                remediation_attempt=request.remediation_attempt,
-                max_remediation_attempts=(
-                    request.max_remediation_attempts
-                    if request.max_remediation_attempts is not None
-                    else self._settings.orchestrator.max_remediation_attempts
-                ),
-                parent_task_id=request.parent_task_id,
-                project_repo_root=request.project_repo_root,
-                post_completion_state=request.post_completion_state,
-                idempotency_key=request.idempotency_key,
-                deadline_utc=request.deadline_utc,
-                expected_outputs=list(request.expected_outputs),
-                expected_content=dict(request.expected_content),
-                state=TaskState.RECEIVED,
-                created_at_utc=now,
-                updated_at_utc=now,
-            )
+                perm_result = self._permissions.evaluate(agent, request.requested_actions)
 
-            self._transition_unlocked(task, TaskState.PLANNED)
-            self._transition_unlocked(task, TaskState.QUEUED)
-            self._transition_unlocked(task, TaskState.ASSIGNED)
-
-            if perm_result.requires_approval:
-                self._transition_unlocked(task, TaskState.WAITING_FOR_APPROVAL)
-                task.approval_reason = perm_result.reason
-                self._set_agent_state_unlocked(
-                    agent.id,
-                    state="waiting_for_approval",
-                    current_task_id=task.id,
+                now = _utc_now()
+                task_id = f"task-{uuid4().hex[:10]}"
+                task = TaskRecord(
+                    id=task_id,
+                    title=request.title,
+                    description=request.description,
+                    assigned_agent_id=agent.id,
+                    priority=request.priority,
+                    complexity=request.complexity,
+                    required_capabilities=list(request.required_capabilities),
+                    requested_actions=list(request.requested_actions),
+                    target_paths=normalized_paths,
+                    dependencies=list(request.dependencies),
+                    tool_calls=list(request.tool_calls),
+                    context_id=request.context_id,
+                    conversation_id=request.conversation_id,
+                    project_id=request.project_id,
+                    require_worktree=request.require_worktree,
+                    timeout_seconds=request.timeout_seconds
+                    or float(self._settings.orchestrator.default_timeout_seconds),
+                    max_retries=(
+                        request.max_retries
+                        if request.max_retries is not None
+                        else self._settings.orchestrator.max_retries
+                    ),
+                    prefer_local=request.prefer_local,
+                    allow_cloud=request.allow_cloud,
+                    preferred_model_id=request.preferred_model_id or agent.model_profile_id,
+                    allow_model_fallback=(
+                        request.allow_model_fallback
+                        if request.allow_model_fallback is not None
+                        else agent.allow_model_fallback
+                    ),
+                    max_tool_iterations=(
+                        request.max_tool_iterations
+                        if request.max_tool_iterations is not None
+                        else self._settings.orchestrator.max_tool_iterations
+                    ),
+                    remediation_attempt=request.remediation_attempt,
+                    max_remediation_attempts=(
+                        request.max_remediation_attempts
+                        if request.max_remediation_attempts is not None
+                        else self._settings.orchestrator.max_remediation_attempts
+                    ),
+                    parent_task_id=request.parent_task_id,
+                    project_repo_root=request.project_repo_root,
+                    post_completion_state=request.post_completion_state,
+                    idempotency_key=request.idempotency_key,
+                    task_fingerprint=fingerprint,
+                    deadline_utc=request.deadline_utc,
+                    expected_outputs=list(request.expected_outputs),
+                    expected_content=dict(request.expected_content),
+                    state=TaskState.RECEIVED,
+                    created_at_utc=now,
+                    updated_at_utc=now,
                 )
 
-            self._tasks[task.id] = task
-            snapshot = task.model_copy()
+                self._transition_unlocked(task, TaskState.PLANNED)
+                self._transition_unlocked(task, TaskState.QUEUED)
+                self._transition_unlocked(task, TaskState.ASSIGNED)
+
+                if perm_result.requires_approval:
+                    self._transition_unlocked(task, TaskState.WAITING_FOR_APPROVAL)
+                    task.approval_reason = perm_result.reason
+                    self._set_agent_state_unlocked(
+                        agent.id,
+                        state="waiting_for_approval",
+                        current_task_id=task.id,
+                    )
+
+                self._tasks[task.id] = task
+                snapshot = task.model_copy()
+
+        if dedup_hit is not None:
+            await self._logs.record(
+                task_id=dedup_hit.id,
+                agent_id=dedup_hit.assigned_agent_id,
+                event="task_deduplicated",
+                detail=(
+                    f"Returned existing active task '{dedup_hit.id}' "
+                    f"(state={dedup_hit.state.value}, fingerprint={fingerprint})"
+                ),
+            )
+            return dedup_hit
 
         await self._persist_task(snapshot)
         if self._command_store is not None:
@@ -589,6 +1007,11 @@ class TaskScheduler:
         await self._on_conversation_idle(conversation_id)
 
     async def dispatch_once(self) -> list[str]:
+        """Serialize dispatch cycles so background loop and run_until_idle never race on slots."""
+        async with self._dispatch_lock:
+            return await self._dispatch_once_impl()
+
+    async def _dispatch_once_impl(self) -> list[str]:
         """Dispatch highest-priority eligible tasks into available concurrent slots."""
         dispatched: list[str] = []
         started_snapshots: list[TaskRecord] = []
@@ -691,7 +1114,12 @@ class TaskScheduler:
                 slot.agent_id = agent.id
                 slot.started_at_utc = _utc_now()
 
-                create_wt = task.require_worktree or bool(task.target_paths)
+                is_readonly_reviewer = task.assigned_agent_id in ("code_reviewer", "security_reviewer")
+                create_wt = (
+                    task.require_worktree
+                    if is_readonly_reviewer
+                    else (task.require_worktree or bool(task.target_paths))
+                )
                 proj_repo = project_repo_map.get(task.project_id) if task.project_id else None
                 if proj_repo is not None and not task.project_repo_root:
                     task.project_repo_root = str(proj_repo)
@@ -836,6 +1264,30 @@ class TaskScheduler:
         return "ready"
 
     async def _execute_in_slot(self, task_id: str, slot_id: str) -> None:
+        try:
+            await self._execute_in_slot_impl(task_id, slot_id)
+        finally:
+            # Invariant: a terminated slot worker must never leave its slot busy or future registered.
+            leaked = False
+            async with self._lock:
+                self._running_futures.pop(task_id, None)
+                for slot in self._slots:
+                    if slot.slot_id == slot_id and slot.task_id == task_id and slot.busy:
+                        self._free_slot_unlocked(slot_id, task_id)
+                        leaked = True
+                        break
+                if leaked:
+                    task = self._tasks.get(task_id)
+                    if task is not None:
+                        task.slot_id = None
+                        self._set_agent_state_unlocked(
+                            task.assigned_agent_id, state="idle", current_task_id=None
+                        )
+            if leaked:
+                await self._worktrees.release(task_id, cleanup_directory=False)
+                self._wake_event.set()
+
+    async def _execute_in_slot_impl(self, task_id: str, slot_id: str) -> None:
         task_snapshot = await self.get_task(task_id)
         if task_snapshot is None:
             return
@@ -926,6 +1378,8 @@ class TaskScheduler:
                 task.model_selection_note = output.model_selection_note
                 task.qa_passed = output.qa_passed
                 task.qa_report = output.qa_report
+                task.review_status = output.review_status
+                task.review_report = output.review_report
                 task.execution_duration_ms = output.execution_duration_ms
                 task.qa_duration_ms = output.qa_duration_ms
                 task.acceptance_verified = output.acceptance_verified
@@ -965,6 +1419,8 @@ class TaskScheduler:
                     from_agent_id=completed_snap.assigned_agent_id,
                     to_agent_id=nxt.assigned_agent_id,
                     task_id=nxt.id,
+                    context_id=nxt.context_id,
+                    idempotency_key=f"handoff:{completed_snap.id}:{nxt.id}",
                     message_type="handoff",
                     content=f"Completed `{completed_snap.title}`; handing off to `{nxt.title}`.",
                 )
@@ -1015,6 +1471,8 @@ class TaskScheduler:
                 task.result = output.content
                 task.qa_passed = False
                 task.qa_report = output.qa_report
+                task.review_status = output.review_status
+                task.review_report = output.review_report
                 task.qa_duration_ms = output.qa_duration_ms
                 task.acceptance_verified = output.acceptance_verified
                 task.assigned_model_id = output.model_id
@@ -1107,14 +1565,21 @@ class TaskScheduler:
                 ),
                 _wake=False,
             )
+            verifier_id = (
+                failed_snap.assigned_agent_id
+                if failed_snap.assigned_agent_id
+                in ("qa_engineer", "code_reviewer", "security_reviewer")
+                else "qa_engineer"
+            )
+            verifier_agent = self._agent_registry.get_agent(verifier_id)
             rerun_qa = await self.submit_task(
                 TaskCreateRequest(
-                    title=f"QA Re-verification (attempt {next_attempt}): {failed_snap.title}",
+                    title=f"Re-verification (attempt {next_attempt}): {failed_snap.title}",
                     description=(
-                        f"Re-run tests in the workspace after remediation fix `{fix_task.id}` "
-                        "and report structured QA results."
+                        f"Re-verify workspace after remediation fix `{fix_task.id}` "
+                        "and produce structured verification results."
                     ),
-                    assigned_agent_id="qa_engineer",
+                    assigned_agent_id=verifier_id,
                     priority=failed_snap.priority,
                     complexity=failed_snap.complexity,
                     dependencies=[fix_task.id],
@@ -1126,8 +1591,8 @@ class TaskScheduler:
                     max_retries=failed_snap.max_retries,
                     prefer_local=failed_snap.prefer_local,
                     allow_cloud=failed_snap.allow_cloud,
-                    preferred_model_id=qa_agent.model_profile_id if qa_agent else None,
-                    allow_model_fallback=qa_agent.allow_model_fallback if qa_agent else True,
+                    preferred_model_id=verifier_agent.model_profile_id if verifier_agent else None,
+                    allow_model_fallback=verifier_agent.allow_model_fallback if verifier_agent else True,
                     max_tool_iterations=failed_snap.max_tool_iterations,
                     deadline_utc=failed_snap.deadline_utc,
                     expected_outputs=list(failed_snap.expected_outputs),
@@ -1155,6 +1620,8 @@ class TaskScheduler:
                 from_agent_id="qa_engineer",
                 to_agent_id=responsible_dev,
                 task_id=fix_task.id,
+                context_id=failed_snap.context_id,
+                idempotency_key=f"qa-remediation:{failed_snap.id}:attempt-{next_attempt}",
                 message_type="handoff",
                 content=f"QA failure remediation attempt {next_attempt}: {detail}",
             )
@@ -1451,6 +1918,10 @@ class TaskScheduler:
                 )
             old_agent = task.assigned_agent_id
             task.assigned_agent_id = new_agent.id
+            # Clear prior agent's approvals/pending approval actions so permissions cannot transfer
+            task.approved_actions = []
+            task.requested_actions = []
+            task.approval_reason = None
             if request.preferred_model_id is not None:
                 task.preferred_model_id = request.preferred_model_id
             else:
@@ -1569,7 +2040,8 @@ class TaskScheduler:
         return snapshot
 
     async def approve_task(self, task_id: str, approval: TaskApprovalRequest) -> TaskRecord:
-        """Approve or reject a task paused in WAITING_FOR_APPROVAL or APPROVAL."""
+        """Approve, reconcile, or reject a task paused in WAITING_FOR_APPROVAL or APPROVAL."""
+        effective_approve = approval.approve and (approval.reconcile_status != "abort")
         async with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -1578,11 +2050,16 @@ class TaskScheduler:
                 raise ValueError(
                     f"Task '{task_id}' is in state '{task.state.value}', not WAITING_FOR_APPROVAL"
                 )
-            if approval.approve:
+            if effective_approve:
                 task.approved_actions = list(
                     dict.fromkeys([*task.approved_actions, *task.requested_actions])
                 )
-                task.approval_reason = f"Approved by {approval.approved_by}"
+                reconcile_note = (
+                    f" (reconcile={approval.reconcile_status})"
+                    if approval.reconcile_status
+                    else ""
+                )
+                task.approval_reason = f"Approved by {approval.approved_by}{reconcile_note}"
                 self._transition_unlocked(task, TaskState.ASSIGNED)
                 self._set_agent_state_unlocked(
                     task.assigned_agent_id, state="idle", current_task_id=None
@@ -1600,13 +2077,50 @@ class TaskScheduler:
         await self._persist_task(snapshot)
         if self._command_store is not None:
             try:
+                exec_rows = await self._command_store.list_tool_executions(task_id=task_id)
+                for erow in exec_rows:
+                    if erow.get("status") not in ("started", "uncertain"):
+                        continue
+                    eid = erow["execution_id"]
+                    if not effective_approve:
+                        await self._command_store.fail_tool_execution(
+                            eid,
+                            error=approval.reason or f"Aborted by {approval.approved_by}",
+                            status="aborted",
+                        )
+                    elif approval.reconcile_status == "mark_completed":
+                        default_out: dict[str, Any] = {
+                            "reconciled": True,
+                            "reconciled_by": approval.approved_by,
+                            "note": approval.reason or "Confirmed completed by human reconciliation",
+                        }
+                        if erow.get("tool_id") == "terminal.run":
+                            cmd = str((erow.get("arguments") or {}).get("command") or "")
+                            default_out = {
+                                "command": cmd,
+                                "exit_code": 0,
+                                "passed": True,
+                                "stdout": approval.reason or "Reconciled as completed",
+                                "stderr": "",
+                                "truncated": False,
+                                "reconciled": True,
+                                "reconciled_by": approval.approved_by,
+                            }
+                        await self._command_store.complete_tool_execution(
+                            eid,
+                            output=approval.reconcile_output or default_out,
+                            audit_id=None,
+                        )
+            except Exception:
+                pass
+            try:
                 pending_records = await self._command_store.list_approval_records(
                     task_id=task_id, status="pending", limit=10
                 )
                 for rec in pending_records:
                     await self._command_store.decide_approval_record(
                         rec["id"],
-                        approved=approval.approve,
+                        approved=effective_approve,
                         approved_by=approval.approved_by,
                         comment=approval.reason,
                     )
@@ -1615,42 +2129,60 @@ class TaskScheduler:
         await self._logs.record(
             task_id=task_id,
             agent_id=snapshot.assigned_agent_id,
-            level="INFO" if approval.approve else "WARNING",
-            event="task_approved" if approval.approve else "task_rejected",
-            detail=f"{'Approved' if approval.approve else 'Rejected'} by {approval.approved_by}",
+            level="INFO" if effective_approve else "WARNING",
+            event="task_approved" if effective_approve else "task_rejected",
+            detail=f"{'Approved' if effective_approve else 'Rejected'} by {approval.approved_by}",
         )
         await self._publish_task_chat_event(
             snapshot,
-            "progress" if approval.approve else "error",
+            "progress" if effective_approve else "error",
             (
                 f"Approved by {approval.approved_by}; resuming `{snapshot.title}`."
-                if approval.approve
+                if effective_approve
                 else f"Rejected by {approval.approved_by}; cancelled `{snapshot.title}`."
             ),
         )
-        if not approval.approve:
+        if not effective_approve:
             await self._maybe_finalize_conversation(snapshot.conversation_id)
         self._notify_subscribers("task_approval_updated", {"task_id": task_id})
         self._wake_event.set()
         return snapshot
 
     async def run_until_idle(self, timeout_seconds: float = 10.0) -> None:
-        """Drive dispatch cycles deterministically until no runnable or active tasks remain."""
+        """Drive dispatch cycles until queues drain, active futures finish, and retry timers settle."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
         while loop.time() < deadline:
-            await self.dispatch_once()
+            dispatched = await self.dispatch_once()
             async with self._lock:
-                handles = list(self._running_futures.values())
-                more_assigned = any(
-                    t.state == TaskState.ASSIGNED
-                    and self._check_dependencies_unlocked(t) == "ready"
+                handles = [h for h in self._running_futures.values() if not h.done()]
+                pending_futures = list(self._running_futures.values())
+                retry_timers = [t for t in self._retry_timers if not t.done()]
+                self._retry_timers.difference_update(
+                    {t for t in self._retry_timers if t.done()}
+                )
+                busy_slots = any(s.busy for s in self._slots)
+                more_runnable = any(
+                    t.state == TaskState.RETRYING
+                    or (
+                        t.state in (TaskState.ASSIGNED, TaskState.QUEUED)
+                        and self._check_dependencies_unlocked(t) == "ready"
+                    )
                     for t in self._tasks.values()
                 )
-            if not handles and not more_assigned:
+            if (
+                not dispatched
+                and not pending_futures
+                and not retry_timers
+                and not busy_slots
+                and not more_runnable
+            ):
                 return
-            if handles:
-                await asyncio.wait(handles, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+            wait_targets = [*handles, *retry_timers]
+            if wait_targets:
+                await asyncio.wait(
+                    wait_targets, timeout=0.25, return_when=asyncio.FIRST_COMPLETED
+                )
             else:
                 await asyncio.sleep(0.01)
         raise TimeoutError(f"Scheduler did not reach idle within {timeout_seconds}s")

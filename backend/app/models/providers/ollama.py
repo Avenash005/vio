@@ -100,9 +100,9 @@ def _parse_ollama_timings(data: dict[str, Any]) -> tuple[float | None, float | N
     if (
         isinstance(eval_count, int)
         and not isinstance(eval_count, bool)
-        and eval_count > 0
+        and eval_count >= 2
         and isinstance(eval_ns, (int, float))
-        and eval_ns > 0
+        and eval_ns >= 10_000_000
     ):
         tps = round(eval_count / (eval_ns / 1_000_000_000.0), 2)
     return load_ms, ttft_ms, tps
@@ -120,12 +120,26 @@ def _parse_ollama_tool_calls(raw_calls: Any) -> list[ToolCallRequest]:
         if not isinstance(name, str) or not name.strip():
             continue
         raw_args = fn.get("arguments") if fn else tc.get("arguments")
-        if isinstance(raw_args, str) and raw_args.strip():
-            try:
-                raw_args = json.loads(raw_args)
-            except ValueError:
-                raw_args = {}
-        args = raw_args if isinstance(raw_args, dict) else {}
+        if raw_args is None or raw_args == "":
+            args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str):
+            stripped = raw_args.strip()
+            if not stripped:
+                args = {}
+            else:
+                try:
+                    decoded = json.loads(stripped)
+                    args = (
+                        decoded
+                        if isinstance(decoded, dict)
+                        else {"__malformed_arguments_error__": "Tool arguments JSON must be an object"}
+                    )
+                except ValueError:
+                    args = {"__malformed_arguments_error__": "Tool arguments must be valid JSON"}
+        else:
+            args = {"__malformed_arguments_error__": "Unsupported tool arguments type"}
         call_id = tc.get("id") if isinstance(tc.get("id"), str) else f"oll_{idx + 1}"
         parsed_calls.append(ToolCallRequest(id=call_id, name=name, arguments=args))
     return parsed_calls
@@ -190,12 +204,26 @@ def _extract_inline_ollama_tool_calls(
         raw_args = item.get("arguments")
         if raw_args is None and isinstance(item.get("parameters"), dict):
             raw_args = item.get("parameters")
-        if isinstance(raw_args, str) and raw_args.strip():
-            try:
-                raw_args = json.loads(raw_args)
-            except ValueError:
-                raw_args = {}
-        args = raw_args if isinstance(raw_args, dict) else {}
+        if raw_args is None or raw_args == "":
+            args = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str):
+            stripped = raw_args.strip()
+            if not stripped:
+                args = {}
+            else:
+                try:
+                    decoded = json.loads(stripped)
+                    args = (
+                        decoded
+                        if isinstance(decoded, dict)
+                        else {"__malformed_arguments_error__": "Inline tool arguments JSON must be an object"}
+                    )
+                except ValueError:
+                    args = {"__malformed_arguments_error__": "Inline tool arguments must be valid JSON"}
+        else:
+            args = {"__malformed_arguments_error__": "Unsupported inline tool arguments type"}
         parsed.append(ToolCallRequest(id=f"oll_text_{idx + 1}", name=resolved_name, arguments=args))
     return parsed
 

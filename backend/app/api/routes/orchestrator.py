@@ -6,26 +6,33 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.api.dependencies import (
+    get_app_settings,
     get_command_store,
     get_context_store,
     get_log_store,
     get_message_bus,
+    get_review_pipeline,
     get_task_scheduler,
     get_worktree_manager,
 )
+from app.core.config import AppSettings
 from app.storage.store import CommandSpaceStore
 from app.orchestrator.context import SharedContextStore
 from app.orchestrator.logs import ExecutionLogStore
 from app.orchestrator.messaging import MessageBus
 from app.orchestrator.permissions import PermissionDeniedError
+from app.orchestrator.review_pipeline import CodeReviewPipeline, ReviewReport
 from app.orchestrator.scheduler import TaskScheduler
 from app.orchestrator.schemas import (
     AgentMessage,
+    AgentMessageAckRequest,
     AgentMessageCreateRequest,
     AgentMessageListResponse,
     ContextEntry,
@@ -237,6 +244,8 @@ async def send_agent_message(
             from_agent_id=request.from_agent_id,
             to_agent_id=request.to_agent_id,
             task_id=request.task_id,
+            context_id=request.context_id,
+            idempotency_key=request.idempotency_key,
             message_type=request.message_type,
             content=request.content,
             metadata=request.metadata,
@@ -251,15 +260,49 @@ async def send_agent_message(
 async def list_agent_messages(
     to_agent_id: str | None = Query(default=None),
     task_id: str | None = Query(default=None),
+    context_id: str | None = Query(default=None),
     unread_only: bool = Query(default=False),
+    unacked_only: bool = Query(default=False),
+    acked: bool | None = Query(default=None),
+    mark_read: bool = Query(default=False),
+    limit: int | None = Query(default=None, ge=1, le=2000),
     message_bus: MessageBus = Depends(get_message_bus),
 ) -> AgentMessageListResponse:
     messages = await message_bus.list_messages(
         to_agent_id=to_agent_id,
         task_id=task_id,
+        context_id=context_id,
+        include_unscoped=False,
         unread_only=unread_only,
+        mark_read=mark_read,
+        unacked_only=unacked_only,
+        acked=acked,
+        limit=limit,
     )
     return AgentMessageListResponse(count=len(messages), messages=messages)
+
+
+@router.post(
+    "/messages/{message_id}/ack",
+    response_model=AgentMessage,
+    summary="Acknowledge receipt of an agent-to-agent message",
+)
+async def acknowledge_agent_message(
+    message_id: str,
+    request: AgentMessageAckRequest | None = None,
+    message_bus: MessageBus = Depends(get_message_bus),
+) -> AgentMessage:
+    try:
+        return await message_bus.acknowledge(
+            message_id,
+            agent_id=request.agent_id if request is not None else None,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
 
 
 @router.get(
@@ -366,6 +409,113 @@ async def list_error_retries(
 ) -> dict[str, object]:
     errors = await command_store.list_error_retries(task_id=task_id, limit=limit)
     return {"count": len(errors), "errors": errors}
+
+
+class ReviewRunRequest(BaseModel):
+    project_id: str | None = None
+    workspace_path: str | None = None
+    task_id: str | None = None
+    conversation_id: str | None = None
+    context_id: str = "default"
+    reviewer_agent_id: str = "code_reviewer"
+    target_paths: list[str] = []
+    preferred_model_id: str | None = None
+    allow_fallback: bool = True
+    run_tests: bool = True
+
+
+@router.post(
+    "/reviews",
+    response_model=ReviewReport,
+    status_code=status.HTTP_201_CREATED,
+    summary="Run evidence-based Deep Code Review on an authorized workspace",
+)
+async def run_code_review(
+    request: ReviewRunRequest,
+    settings: AppSettings = Depends(get_app_settings),
+    pipeline: CodeReviewPipeline = Depends(get_review_pipeline),
+) -> ReviewReport:
+    ws_root: Path | None = None
+    if request.workspace_path:
+        candidate = Path(request.workspace_path).resolve()
+        allowed_roots = (
+            settings.workspace_dir.resolve(),
+            settings.project_root.resolve(),
+        )
+        if not any(candidate.is_relative_to(r) for r in allowed_roots):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Requested workspace_path is outside permitted workspace/project boundaries",
+            )
+        ws_root = candidate
+    elif request.project_id:
+        import re
+
+        pid = request.project_id.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pid) or ".." in pid:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invalid project_id format",
+            )
+        projects_dir = (settings.workspace_dir / "projects").resolve()
+        ws_root = (projects_dir / pid).resolve()
+        if not ws_root.is_relative_to(projects_dir):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="project_id resolves outside projects workspace boundary",
+            )
+    else:
+        ws_root = settings.workspace_dir.resolve()
+
+    return await pipeline.review_workspace(
+        ws_root,
+        task_id=request.task_id,
+        conversation_id=request.conversation_id,
+        project_id=request.project_id,
+        context_id=request.context_id,
+        reviewer_agent_id=request.reviewer_agent_id,
+        target_paths=list(request.target_paths),
+        preferred_model_id=request.preferred_model_id,
+        allow_fallback=request.allow_fallback,
+        run_tests=request.run_tests,
+    )
+
+
+@router.get("/reviews", summary="List persisted Deep Code Review reports")
+async def list_code_reviews(
+    task_id: str | None = Query(default=None),
+    project_id: str | None = Query(default=None),
+    conversation_id: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> dict[str, object]:
+    reports = await command_store.list_review_reports(
+        task_id=task_id,
+        project_id=project_id,
+        conversation_id=conversation_id,
+        status=status_filter,
+        limit=limit,
+    )
+    return {"count": len(reports), "reviews": reports}
+
+
+@router.get(
+    "/reviews/{review_id}",
+    response_model=ReviewReport,
+    summary="Fetch a single persisted Deep Code Review report with findings",
+)
+async def get_code_review(
+    review_id: str,
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> ReviewReport:
+    raw = await command_store.get_review_report(review_id)
+    if raw is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Review report '{review_id}' not found",
+        )
+    return ReviewReport.model_validate(raw)
 
 
 @router.get(
