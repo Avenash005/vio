@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAppStore } from "../stores/appStore";
 import type { OrchestratorSSEEvent } from "../types/api";
 import { violetApi } from "../services/api";
+import { CoalescedSseInvalidation } from "./coalescedSseInvalidation";
 
 export function buildSseUrl(apiBaseUrl: string): string {
   const path = "/api/v1/orchestrator/stream";
@@ -29,6 +30,7 @@ export function useOrchestratorStream(enabled = true): { reconnect: () => void }
     let source: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
+    const sseInvalidation = new CoalescedSseInvalidation(queryClient);
 
     const connect = () => {
       if (closed) return;
@@ -45,11 +47,7 @@ export function useOrchestratorStream(enabled = true): { reconnect: () => void }
           const parsed = JSON.parse(event.data) as OrchestratorSSEEvent;
           recordSseEvent(parsed.timestamp_utc);
           if (parsed.type !== "snapshot") {
-            void queryClient.invalidateQueries({ queryKey: ["orchestrator"] });
-            void queryClient.invalidateQueries({ queryKey: ["agents"] });
-            void queryClient.invalidateQueries({ queryKey: ["command"] });
-            void queryClient.invalidateQueries({ queryKey: ["tools"] });
-            void queryClient.invalidateQueries({ queryKey: ["models"] });
+            sseInvalidation.schedule();
           }
         } catch {
           // Ignore malformed keep-alive comments/frames
@@ -100,6 +98,7 @@ export function useOrchestratorStream(enabled = true): { reconnect: () => void }
     return () => {
       closed = true;
       if (retryTimer) clearTimeout(retryTimer);
+      sseInvalidation.dispose();
       source?.close();
       setSseState("disconnected");
     };

@@ -189,7 +189,7 @@ def create_app(
             await resolved_provider_manager.stop_health_monitor()
             await resolved_scheduler.stop()
             await resolved_provider_manager.aclose()
-            resolved_command_store.close()
+            await resolved_command_store.aclose()
             logger.info("Shutting down %s", resolved_settings.platform.name)
 
     app = FastAPI(

@@ -62,7 +62,9 @@ describe("useOrchestratorStream SSE connection", () => {
       );
     });
     expect(useAppStore.getState().lastSseEventAt).toBe("2026-12-05T10:00:00Z");
-    expect(invalidateSpy).toHaveBeenCalled();
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(50));
+    expect(invalidateSpy).toHaveBeenCalledTimes(5);
 
     // Simulate stream error -> reconnecting -> new EventSource created after backoff
     act(() => {
@@ -79,6 +81,36 @@ describe("useOrchestratorStream SSE connection", () => {
     unmount();
     expect(MockEventSource.instances[1]!.closed).toBe(true);
     expect(useAppStore.getState().sseState).toBe("disconnected");
+  });
+
+  it("coalesces event bursts and clears pending invalidation on unmount", () => {
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { unmount } = renderHook(() => useOrchestratorStream(true), { wrapper });
+    const source = MockEventSource.instances[0]!;
+    act(() => {
+      for (let index = 0; index < 30; index += 1) {
+        source.onmessage?.(new MessageEvent("message", {
+          data: JSON.stringify({ type: "task_updated", task_id: "task-" + index }),
+        }));
+      }
+    });
+    act(() => vi.advanceTimersByTime(49));
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(invalidateSpy).toHaveBeenCalledTimes(5);
+
+    act(() => {
+      source.onmessage?.(new MessageEvent("message", {
+        data: JSON.stringify({ type: "task_completed", task_id: "pending" }),
+      }));
+    });
+    unmount();
+    act(() => vi.advanceTimersByTime(100));
+    expect(invalidateSpy).toHaveBeenCalledTimes(5);
   });
 
   it("stops reconnecting and clears auth after the session expires", async () => {

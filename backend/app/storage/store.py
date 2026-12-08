@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
+from functools import wraps
 import json
 import logging
 import sqlite3
+import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +20,105 @@ from pydantic import BaseModel, Field
 from app.storage.migrations import apply_migrations
 
 logger = logging.getLogger("violet.storage")
+
+
+class _SQLiteWorker:
+    """Own one SQLite connection on a dedicated event-loop thread."""
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ready = threading.Event()
+        self._stopped = False
+        self.connection: sqlite3.Connection | None = None
+        self.thread_id: int | None = None
+        self._thread = threading.Thread(
+            target=self._run, name="violet-sqlite", daemon=True
+        )
+        self._thread.start()
+        self._ready.wait()
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self.thread_id = threading.get_ident()
+        self._ready.set()
+        loop.run_forever()
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
+
+    async def run(self, operation: Any) -> Any:
+        if threading.get_ident() == self.thread_id:
+            return await operation
+        if self._stopped or self._loop is None:
+            operation.close()
+            raise RuntimeError("SQLite worker is closed")
+
+        async def invoke() -> Any:
+            return await operation
+
+        future: Future[Any] = asyncio.run_coroutine_threadsafe(invoke(), self._loop)
+        # SQLite transactions are synchronous and cannot be interrupted safely.
+        # Shield the worker operation so cancellation stops the caller's wait but
+        # lets an already-started transaction finish and commit/rollback normally.
+        return await asyncio.shield(asyncio.wrap_future(future))
+
+    def call(self, callback: Any) -> Any:
+        if threading.get_ident() == self.thread_id:
+            return callback()
+        if self._stopped or self._loop is None:
+            raise RuntimeError("SQLite worker is closed")
+
+        async def invoke() -> Any:
+            return callback()
+
+        return asyncio.run_coroutine_threadsafe(invoke(), self._loop).result()
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if threading.current_thread() is not self._thread:
+            self._thread.join()
+
+    def shutdown(self) -> None:
+        if self._stopped:
+            return
+        try:
+            if self.connection is not None:
+                self.call(self.connection.close)
+        finally:
+            self.stop()
+
+
+def _shutdown_sqlite_worker(worker: _SQLiteWorker) -> None:
+    worker.shutdown()
+
+
+def _dispatch_database_methods(cls: type[Any]) -> type[Any]:
+    """Run public async persistence methods on the store's single DB loop."""
+    for name, method in tuple(vars(cls).items()):
+        if (
+            name.startswith("_")
+            or name == "aclose"
+            or not asyncio.iscoroutinefunction(method)
+        ):
+            continue
+
+        @wraps(method)
+        async def dispatch(self: Any, *args: Any, __method: Any = method, **kwargs: Any) -> Any:
+            if self._closed:
+                raise RuntimeError("CommandSpaceStore is closed")
+            return await self._worker.run(__method(self, *args, **kwargs))
+
+        setattr(cls, name, dispatch)
+    return cls
 
 
 def _utc_now() -> str:
@@ -84,14 +187,15 @@ class AgentModelAssignmentRecord(BaseModel):
     updated_at_utc: str
 
 
+@_dispatch_database_methods
 class CommandSpaceStore:
-    """Async-safe SQLite-backed store for multi-AI Command Space persistence."""
+    """SQLite-backed store whose connection is owned by a dedicated DB thread."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path.resolve()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = asyncio.Lock()
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._closed = False
+        self._worker = _SQLiteWorker()
         try:
             import os
 
@@ -99,15 +203,41 @@ class CommandSpaceStore:
                 os.chmod(self._db_path, 0o600)
         except OSError:
             pass
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout = 5000;")
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA journal_mode = WAL;")
-        apply_migrations(self._conn)
-        self._ensure_defaults()
+        try:
+            self._worker.call(self._initialize_connection)
+        except BaseException:
+            self._worker.shutdown()
+            raise
+        self._conn = self._worker.connection
+        self._finalizer = weakref.finalize(self, _shutdown_sqlite_worker, self._worker)
+
+    def _initialize_connection(self) -> None:
+        self._worker.connection = sqlite3.connect(str(self._db_path))
+        self._conn = self._worker.connection
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            apply_migrations(self._conn)
+            self._lock = asyncio.Lock()
+            self._ensure_defaults()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
-        self._conn.close()
+        if self._closed:
+            return
+        self._closed = True
+        self._finalizer()
+
+    async def aclose(self) -> None:
+        """Close the connection and worker without blocking the application loop."""
+        if self._closed:
+            return
+        self._closed = True
+        await asyncio.to_thread(self._finalizer)
 
     def _ensure_defaults(self) -> None:
         row = self._conn.execute("SELECT id FROM projects LIMIT 1").fetchone()

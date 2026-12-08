@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -331,14 +332,15 @@ def test_command_space_persistence_model_assignment_coordinator_and_events(
     # 6. Verify SQLite persistence survives reopening a fresh CommandSpaceStore instance
     reopened = CommandSpaceStore(db_path)
     try:
-        persisted_msgs = reopened._conn.execute(
-            "SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ?", (conv_id,)
-        ).fetchone()[0]
-        assert persisted_msgs >= 8
-        assignments = reopened._conn.execute(
-            "SELECT model_profile_id FROM agent_model_assignments WHERE agent_id = 'backend_engineer'"
-        ).fetchone()
-        assert assignments is not None
-        assert assignments[0] == "cloud-anthropic-coding"
+        with sqlite3.connect(str(db_path)) as verify_conn:
+            persisted_msgs = verify_conn.execute(
+                "SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ?", (conv_id,)
+            ).fetchone()[0]
+            assert persisted_msgs >= 8
+            assignments = verify_conn.execute(
+                "SELECT model_profile_id FROM agent_model_assignments WHERE agent_id = 'backend_engineer'"
+            ).fetchone()
+            assert assignments is not None
+            assert assignments[0] == "cloud-anthropic-coding"
     finally:
         reopened.close()
