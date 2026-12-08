@@ -19,6 +19,11 @@ from app.tools.mcp import HttpMCPTransport, MCPTransport
 from app.tools.schemas import MCPServerConfig, ToolExecuteRequest
 
 
+async def _public_test_resolver(_host: str, _port: int, _timeout: float) -> list[str]:
+    """Return a documentation-only public address without performing DNS/network I/O."""
+    return ["93.184.216.34"]
+
+
 class _MockGitHubMCPTransport(MCPTransport):
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
         if method == "initialize":
@@ -138,6 +143,7 @@ async def test_http_mcp_transport_and_github_write_block(
             "context7": HttpMCPTransport(
                 "https://mcp.context7.com/mcp",
                 transport=httpx.MockTransport(http_handler),
+                resolver=_public_test_resolver,
             ),
             "github": _MockGitHubMCPTransport(),
         },

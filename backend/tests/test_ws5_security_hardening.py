@@ -62,6 +62,12 @@ from app.tools.terminal import classify_terminal_command, validate_command
 from tests.conftest import make_mock_ollama_client
 
 
+async def _mock_public_mcp_resolver(
+    _host: str, _port: int, _timeout: float
+) -> list[str]:
+    return ["93.184.216.34"]
+
+
 class _DummyBrowserBackend(BrowserBackend):
     async def navigate(self, url: str, timeout_ms: int) -> dict[str, Any]:
         return {"url": url, "title": "Dummy", "status_code": 200}
@@ -940,6 +946,7 @@ async def test_llm_tool_validation_mcp_ssrf_and_github_write_guard(
         transport=httpx.MockTransport(
             lambda _r: httpx.Response(200, content=b"{" + b"a" * (2 * 1024 * 1024 + 50))
         ),
+        resolver=_mock_public_mcp_resolver,
     )
     with pytest.raises(ToolExecutionError, match="exceeds maximum"):
         await oversized_http.request("tools/list")
