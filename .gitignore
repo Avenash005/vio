@@ -8,6 +8,7 @@ __pycache__/
 venv/
 ENV/
 .pytest_cache/
+.verify-tmp/
 .mypy_cache/
 .ruff_cache/
 htmlcov/
