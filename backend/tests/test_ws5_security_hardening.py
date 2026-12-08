@@ -689,7 +689,9 @@ async def test_workspace_isolation_windows_paths_symlinks_config_and_limits(
         assert paths_overlap("Backend/app.py", "backend/App.py") is True
 
 
-async def test_secret_redaction_across_logs_providers_bus_context_and_db(tmp_path: Path) -> None:
+async def test_secret_redaction_across_logs_providers_bus_context_and_db(
+    project_root: Path, tmp_path: Path
+) -> None:
     """Verify Area D & G: comprehensive secret redaction and SQLite transaction/migration safety."""
     sample_secrets = [
         "AKIAIOSFODNN7EXAMPLE",
@@ -752,7 +754,7 @@ async def test_secret_redaction_across_logs_providers_bus_context_and_db(tmp_pat
     db_path = tmp_path / "sec_store.db"
     store = CommandSpaceStore(db_path)
     try:
-        agents_reg = AgentRegistry.from_yaml(Path("D:/orch/config/agents.yaml"))
+        agents_reg = AgentRegistry.from_yaml(project_root / "config" / "agents.yaml")
         bus = MessageBus(agents_reg, command_store=store)
         ctx = SharedContextStore(command_store=store)
         logs = ExecutionLogStore(command_store=store)
