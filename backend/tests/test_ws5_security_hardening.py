@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -494,8 +495,10 @@ async def test_workspace_isolation_windows_paths_symlinks_config_and_limits(
         with pytest.raises((ToolValidationError, ToolPermissionDeniedError)):
             resolve_workspace_path(ws, fp)
 
-    # Symlink escape outside workspace rejected cleanly
-    outside_file = tmp_path / "secret_host.txt"
+    # Symlink escape outside workspace rejected cleanly.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret_host.txt"
     outside_file.write_text("TOP_SECRET", encoding="utf-8")
     link_path = ws / "escape.txt"
     try:
@@ -506,17 +509,59 @@ async def test_workspace_isolation_windows_paths_symlinks_config_and_limits(
         with pytest.raises(ToolValidationError):
             resolve_workspace_path(ws, "escape.txt")
 
+    dir_link = ws / "escape_dir"
+    try:
+        os.symlink(outside_dir, dir_link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pass
+    if dir_link.exists() or dir_link.is_symlink():
+        with pytest.raises(ToolValidationError):
+            resolve_workspace_path(ws, "escape_dir/secret_host.txt")
+
+    # Windows junctions are distinct from symlinks and are supported on standard
+    # Windows filesystems. Verify them when the host permits creating one.
+    if os.name == "nt":
+        junction = ws / "junction_escape"
+        junction_result = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(junction), str(outside_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if junction_result.returncode == 0:
+            with pytest.raises(ToolValidationError):
+                resolve_workspace_path(ws, "junction_escape/secret_host.txt")
+
     # ToolExecutor protects Violet config/ files, enforces write size limit, and restricts browser.screenshot
+    # Treat the test project as an isolated configured repository. The previous
+    # setup used the real repository root, which also contained pytest's tmp_path;
+    # that made the supposed sibling an allowed descendant of project_root.
+    isolated_project_root = tmp_path / "project_root"
+    isolated_project_root.mkdir()
+    shutil.copytree(project_root / "config", isolated_project_root / "config")
     env = EnvSettings(_env_file=None, violet_workspace_dir=ws, violet_log_dir=tmp_path / "logs")
-    settings = build_app_settings(project_root=project_root, env_settings=env)
+    settings = build_app_settings(project_root=isolated_project_root, env_settings=env)
     agents = AgentRegistry.from_yaml(settings.agents_config_path)
     creds = CredentialResolver(env)
     reg = build_default_tool_registry(settings, creds, browser_backend=_DummyBrowserBackend())
     executor = ToolExecutor(settings, agents, reg, ToolAuditLogStore())
 
-    # Sibling under workspace_dir.parent rejected as project_repo_root
+    # A sibling outside both configured roots is rejected before the read tool
+    # runs, even when the requested file exists.
     sibling_dir = tmp_path / "unrelated_sibling"
     sibling_dir.mkdir()
+    (sibling_dir / "anything.txt").write_text("must not be read", encoding="utf-8")
+    read_tool = reg.get("fs.read_file")
+    assert read_tool is not None
+    read_tool_called = False
+    original_read_run = read_tool.run
+
+    async def track_read_run(validated_input: Any, context: ToolExecutionContext) -> Any:
+        nonlocal read_tool_called
+        read_tool_called = True
+        return await original_read_run(validated_input, context)
+
+    read_tool.run = track_read_run  # type: ignore[method-assign]
     with pytest.raises(ToolPermissionDeniedError):
         await executor.execute(
             "fs.read_file",
@@ -526,6 +571,21 @@ async def test_workspace_isolation_windows_paths_symlinks_config_and_limits(
                 arguments={"path": "anything.txt"},
             ),
         )
+    assert read_tool_called is False
+
+    # An absolute working directory outside the configured project/workspace
+    # roots is rejected by the executor before filesystem access as well.
+    with pytest.raises(ToolValidationError):
+        await executor.execute(
+            "fs.read_file",
+            ToolExecuteRequest(
+                agent_id="backend_engineer",
+                working_dir=str(sibling_dir),
+                arguments={"path": "anything.txt"},
+            ),
+        )
+    assert read_tool_called is False
+    read_tool.run = original_read_run  # type: ignore[method-assign]
 
     # Attempting to write into Violet config/ directory via project_root is denied
     with pytest.raises(ToolPermissionDeniedError):
@@ -533,7 +593,7 @@ async def test_workspace_isolation_windows_paths_symlinks_config_and_limits(
             "fs.write_file",
             ToolExecuteRequest(
                 agent_id="devops_engineer",
-                working_dir=str(project_root),
+                working_dir=str(isolated_project_root),
                 arguments={"path": "config/settings.yaml", "content": "github_write_enabled: true"},
             ),
         )

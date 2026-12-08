@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,11 @@ class _MockBrowserBackend(BrowserBackend):
 
 
 def _make_tool_stack(
-    project_root: Path, tmp_path: Path, *, github_token: str | None = None
+    project_root: Path,
+    tmp_path: Path,
+    *,
+    github_token: str | None = None,
+    git_repo_root: Path | None = None,
 ) -> tuple[ToolExecutor, ToolAuditLogStore, AgentRegistry, Any]:
     ws_dir = tmp_path / "workspace"
     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -52,9 +57,10 @@ def _make_tool_stack(
         _env_file=None,
         violet_log_dir=tmp_path / "logs",
         violet_workspace_dir=ws_dir,
+        violet_config_dir=project_root / "config",
         github_token=github_token,
     )
-    settings = build_app_settings(project_root=project_root, env_settings=env)
+    settings = build_app_settings(project_root=git_repo_root or project_root, env_settings=env)
     agent_registry = AgentRegistry.from_yaml(settings.agents_config_path)
     resolver = CredentialResolver(env)
 
@@ -256,8 +262,22 @@ async def test_terminal_validation_timeout_and_redaction(
 async def test_browser_and_readonly_git_github_tools(
     project_root: Path, tmp_path: Path
 ) -> None:
+    # The Git status assertion must observe an isolated, known branch rather than
+    # whichever branch happens to be checked out in the developer's repository.
+    git_repo = tmp_path / "git-repo"
+    git_repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "violet@test.local"], cwd=git_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Violet Test"], cwd=git_repo, check=True)
+    (git_repo / "README.md").write_text("isolated git status fixture\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "test: initialize isolated repo"], cwd=git_repo, check=True, capture_output=True)
+
     executor, audit, _, _ = _make_tool_stack(
-        project_root, tmp_path, github_token="ghp_secret1234567890abcdef"
+        project_root,
+        tmp_path,
+        github_token="ghp_secret1234567890abcdef",
+        git_repo_root=git_repo,
     )
 
     with pytest.raises(ToolValidationError):
