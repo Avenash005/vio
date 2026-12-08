@@ -80,4 +80,27 @@ describe("useOrchestratorStream SSE connection", () => {
     expect(MockEventSource.instances[1]!.closed).toBe(true);
     expect(useAppStore.getState().sseState).toBe("disconnected");
   });
+
+  it("stops reconnecting and clears auth after the session expires", async () => {
+    useAppStore.setState({ authInitialized: true, authRequired: true, authenticated: true });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      auth_required: true, authenticated: false, csrf_token: null,
+    }), { status: 200, headers: { "Content-Type": "application/json" } })));
+    const qc = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { unmount } = renderHook(() => useOrchestratorStream(true), { wrapper });
+    const source = MockEventSource.instances[0]!;
+    await act(async () => {
+      source.onerror?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(source.closed).toBe(true);
+    expect(useAppStore.getState().authenticated).toBe(false);
+    act(() => vi.advanceTimersByTime(30000));
+    expect(MockEventSource.instances).toHaveLength(1);
+    unmount();
+  });
 });

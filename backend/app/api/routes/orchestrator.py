@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -523,18 +523,26 @@ async def get_code_review(
     summary="Stream real-time orchestrator and agent status events via SSE",
 )
 async def stream_orchestrator_events(
+    request: Request,
     once: bool = Query(
         default=False,
         description="When true, emit the initial snapshot event and close the stream",
     ),
     scheduler: TaskScheduler = Depends(get_task_scheduler),
 ) -> StreamingResponse:
+    cookie_session_id = request.cookies.get("violet_session")
+    cookie_authenticated = bool(
+        cookie_session_id
+        and request.app.state.operator_sessions.get(cookie_session_id)
+    )
     async def event_stream() -> AsyncIterator[str]:
         agen = scheduler.subscribe_events()
         try:
             while True:
+                if cookie_authenticated and request.app.state.operator_sessions.get(cookie_session_id) is None:
+                    return
                 try:
-                    event = await asyncio.wait_for(anext(agen), timeout=15.0)
+                    event = await asyncio.wait_for(anext(agen), timeout=1.0)
                     yield f"data: {json.dumps(event)}\n\n"
                     if once:
                         return
@@ -545,4 +553,7 @@ async def stream_orchestrator_events(
         finally:
             await agen.aclose()
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

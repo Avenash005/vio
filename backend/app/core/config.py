@@ -6,6 +6,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr, field_validator
@@ -116,6 +117,7 @@ class EnvSettings(BaseSettings):
     violet_ollama_timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
     violet_api_token: SecretStr | None = None
     violet_require_api_auth: bool | None = None
+    violet_public_origin: str | None = None
 
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
@@ -153,6 +155,7 @@ class AppSettings(BaseModel):
     configured_secrets: dict[str, bool]
     api_auth_enabled: bool = False
     api_auth_required: bool = False
+    public_origin: str | None = None
 
     @property
     def agents_config_path(self) -> Path:
@@ -287,6 +290,19 @@ def build_app_settings(
         or platform_cfg.environment.strip().lower() == "production"
         or token_defined
     )
+    public_origin = env.violet_public_origin.rstrip("/") if env.violet_public_origin else None
+    if public_origin:
+        parsed_origin = urlsplit(public_origin)
+        if (
+            parsed_origin.scheme not in {"http", "https"}
+            or not parsed_origin.hostname
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            raise ValueError("Security configuration error: VIOLET_PUBLIC_ORIGIN must be a valid origin without credentials, path, query, or fragment.")
     if (
         non_loopback_host
         or platform_cfg.environment.strip().lower() == "production"
@@ -296,6 +312,10 @@ def build_app_settings(
             "Security configuration error: VIOLET_API_TOKEN must be configured and non-empty "
             "when binding non-loopback hosts, running in production, or require_api_auth is enabled."
         )
+    if (non_loopback_host or platform_cfg.environment.strip().lower() == "production") and (
+        not public_origin or not public_origin.startswith("https://")
+    ):
+        raise ValueError("Security configuration error: VIOLET_PUBLIC_ORIGIN must be an HTTPS origin for production or non-loopback deployments.")
 
     return AppSettings(
         project_root=root,
@@ -315,6 +335,7 @@ def build_app_settings(
         configured_secrets=configured_secrets,
         api_auth_enabled=api_auth_enabled,
         api_auth_required=api_auth_required,
+        public_origin=public_origin,
     )
 
 

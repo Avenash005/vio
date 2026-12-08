@@ -128,7 +128,7 @@ def test_auth_fail_closed_cors_payload_limit_and_error_redaction(
         assert client.get("/api/v1/health").status_code == 200
         res = client.get("/api/v1/agents")
         assert res.status_code == 401
-        assert "unconfigured" in res.json()["detail"].lower()
+        assert res.json()["detail"] == "Authentication required"
 
     # 3. Valid token: fail closed on bad/missing tokens, allow OPTIONS CORS preflight, enforce 4 MiB cap
     monkeypatch.delenv("VIOLET_API_TOKEN", raising=False)

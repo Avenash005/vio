@@ -18,6 +18,8 @@ import { Button } from "../components/ui/Button";
 import { useOrchestratorStream } from "../hooks/useOrchestratorStream";
 import { useHealthQuery, useOrchestratorStatusQuery } from "../hooks/useVioletQueries";
 import { useAppStore } from "../stores/appStore";
+import { violetApi } from "../services/api";
+import { useQueryClient } from "@tanstack/react-query";
 
 const NAV_ITEMS = [
   { to: "/", label: "Command Space", icon: MessageSquareCode, end: true },
@@ -31,10 +33,13 @@ const NAV_ITEMS = [
 ] as const;
 
 export function DashboardLayout() {
+  const queryClient = useQueryClient();
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const demoMode = useAppStore((s) => s.demoMode);
   const sseState = useAppStore((s) => s.sseState);
+  const authRequired = useAppStore((s) => s.authRequired);
+  const clearAuth = useAppStore((s) => s.clearAuth);
 
   const { reconnect } = useOrchestratorStream(true);
   const healthQuery = useHealthQuery();
@@ -138,6 +143,13 @@ export function DashboardLayout() {
 
           <div className="flex flex-wrap items-center gap-2">
             {demoMode && <Badge tone="warning">Demo Mode Active</Badge>}
+            {!demoMode && authRequired && <Badge tone="success">Authenticated Live Mode</Badge>}
+            {authRequired && <Button size="sm" variant="ghost" onClick={() => {
+              void violetApi.logout().catch(() => undefined).finally(() => {
+                clearAuth();
+                queryClient.clear();
+              });
+            }}>Log out</Button>}
             <Badge tone={backendOnline ? "success" : "danger"}>
               Backend: {backendOnline ? "Connected" : "Offline"}
             </Badge>

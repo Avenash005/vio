@@ -10,6 +10,7 @@ import { OverviewPage } from "./pages/OverviewPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TasksPage } from "./pages/TasksPage";
 import { ToolsPage } from "./pages/ToolsPage";
+import { AuthGate } from "./components/AuthGate";
 
 export function createAppQueryClient(): QueryClient {
   return new QueryClient({
@@ -46,7 +47,7 @@ export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <AppRoutes />
+        <AuthGate><AppRoutes /></AuthGate>
       </BrowserRouter>
     </QueryClientProvider>
   );

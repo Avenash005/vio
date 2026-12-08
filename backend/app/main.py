@@ -15,6 +15,7 @@ from app.api.router import api_v1_router
 from app.api.routes.health import router as health_router
 from app.core.config import AppSettings, CredentialResolver, EnvSettings, get_settings
 from app.core.logging import configure_logging
+from app.core.sessions import OperatorSessionStore
 from app.github.client import GitHubApiClient
 from app.github.engine import GitHubEngineeringEngine
 from app.github.git_ops import GitEngine
@@ -196,8 +197,29 @@ def create_app(
         version=resolved_settings.platform.version,
         description="Multi-model, multi-agent AI engineering platform by Violet Star.",
         lifespan=lifespan,
+        docs_url=None if resolved_settings.platform.environment.strip().lower() == "production" else "/docs",
+        redoc_url=None if resolved_settings.platform.environment.strip().lower() == "production" else "/redoc",
+        openapi_url=None if resolved_settings.platform.environment.strip().lower() == "production" else "/openapi.json",
     )
     _MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB request payload limit
+    operator_token = resolved_credentials.get_secret("VIOLET_API_TOKEN")
+    auth_required = bool(
+        resolved_settings.api_auth_required
+        or resolved_settings.security.require_api_auth
+        or resolved_settings.host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}
+        or resolved_settings.platform.environment.strip().lower() == "production"
+        or operator_token is not None
+    )
+    local_origins = {
+        "http://127.0.0.1:5173", "http://localhost:5173",
+        "http://127.0.0.1:4173", "http://localhost:4173",
+    }
+    allowed_origins = {resolved_settings.public_origin} if resolved_settings.public_origin else local_origins
+    app.state.operator_sessions = OperatorSessionStore()
+    app.state.operator_token = operator_token
+    app.state.auth_required = auth_required
+    app.state.secure_cookies = resolved_settings.platform.environment.strip().lower() == "production" or bool(resolved_settings.public_origin)
+    app.state.allowed_origins = allowed_origins
 
     @app.middleware("http")
     async def request_size_limit_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -222,48 +244,46 @@ def create_app(
 
     @app.middleware("http")
     async def api_token_auth_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
-        expected_token = resolved_credentials.get_secret("VIOLET_API_TOKEN")
-        auth_required = bool(
-            resolved_settings.api_auth_required
-            or resolved_settings.security.require_api_auth
-            or resolved_settings.host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}
-            or resolved_settings.platform.environment.strip().lower() == "production"
-            or expected_token is not None
-        )
+        expected_token = operator_token
+        is_auth_route = request.url.path in {"/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout"}
         if (
             auth_required
             and request.method != "OPTIONS"
             and request.url.path.startswith("/api/v1")
             and request.url.path != "/api/v1/health"
+            and not is_auth_route
         ):
             if not expected_token:
                 return JSONResponse(
                     status_code=401,
-                    content={"detail": "Unauthorized: API authentication required but token is unconfigured"},
+                    content={"detail": "Authentication required"},
                 )
             auth_hdr = request.headers.get("authorization", "")
             bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
             alt_hdr = request.headers.get("x-violet-token", "").strip()
             candidate = bearer or alt_hdr
-            if not candidate or not hmac.compare_digest(candidate, expected_token):
+            if candidate and expected_token and hmac.compare_digest(candidate, expected_token):
+                return await call_next(request)
+            session = app.state.operator_sessions.get(request.cookies.get("violet_session"))
+            if session is None:
                 return JSONResponse(
                     status_code=401,
-                    content={"detail": "Unauthorized: invalid or missing API token"},
+                    content={"detail": "Authentication required"},
                 )
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                origin = request.headers.get("origin", "").rstrip("/")
+                csrf = request.headers.get("x-violet-csrf", "")
+                if origin not in allowed_origins or not hmac.compare_digest(csrf, session.csrf_token):
+                    return JSONResponse(status_code=403, content={"detail": "Request rejected"})
         return await call_next(request)
 
     # Register CORSMiddleware AFTER HTTP middlewares so it runs outermost (handling OPTIONS preflight and 401/413 headers).
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:4173",
-            "http://localhost:4173",
-        ],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=sorted(allowed_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Violet-Token", "X-Violet-CSRF"],
     )
 
     app.state.settings = resolved_settings
