@@ -67,7 +67,7 @@ The currently verified pair is HTTPX 0.29.0 and HTTPCore 1.0.9. Their ranges in 
 ## Known limitations
 
 - A GitHub-hosted workflow has not run as part of this work. Action execution, hosted runner cache behavior, the container secret scan, and both remote audit data sources remain pending in GitHub Actions.
-- `pip-audit` was not run locally because it is not installed in the project environment. An isolated `npm audit` against the repaired lock exited 1 and reported five findings: two moderate, one high, and two critical, affecting Vitest/tinypool and React Router. The suggested npm fixes require major upgrades (Vitest 5 and React Router 7); those unrelated breaking upgrades were not applied or suppressed. The CI audit job will remain failing until the findings are triaged and remediated in an approved dependency change. Advisory results can change as vulnerability databases change.
+- Phase 12E.2 resolved the five npm audit entries with React Router 7 and Vitest 5; the local full-tree `npm audit` then reported zero vulnerabilities. Phase 12E.3 ran the CI-pinned pip-audit 2.10.1 against the backend lock and found no known vulnerabilities after pytest remediation. These are local audit results; hosted CI must rerun both sources against the resulting branch. Advisory results can change as vulnerability databases change.
 - The backend lock was resolved on Windows. Its Linux x86_64 uvloop entry is hash-pinned, but a clean Ubuntu installation has not been executed locally; hosted CI must verify that install.
 - Starlette 1.10.0 emits a deprecation warning for the legacy `httpx` TestClient path and recommends `httpx2`. No compatibility change was made because `httpx2` is not an existing dependency and a narrow safe migration has not been validated. The warning does not fail tests.
 - `pip-tools` is a lock-generation tool, not a runtime/test dependency. Lock regeneration tooling is intentionally not installed into the working project venv.
@@ -77,3 +77,10 @@ The currently verified pair is HTTPX 0.29.0 and HTTPCore 1.0.9. Their ranges in 
 - Backend and Python audit jobs use `ubuntu-24.04`; frontend and secret-scan runner settings are unchanged. Python 3.12.10 remains pinned.
 - `frontend/package-lock.json` now places picomatch 4.0.7 at the root for Vite's fdir peer and picomatch 2.3.2 under only the three packages that require v2. `package.json` constraints and all other locked package versions were preserved.
 - The secret-redaction test loads `config/agents.yaml` using the existing `project_root` fixture rather than assuming a local `D:/orch` checkout.
+
+## Phase 12E.3 cross-platform and Python dependency remediation
+
+- The Deep Code Reviewer API now rejects foreign-platform drive-qualified paths before native path resolution, then retains the existing resolved-root check for traversal and symlink escapes.
+- The API regression uses a temporary project root and a sibling unauthorized directory. Cross-platform path syntax cases cover Windows drive/UNC inputs, POSIX absolute paths, and drive-relative paths; the integration test also covers traversal and symlink destinations where supported.
+- `pytest` is fixed at 9.0.3 or newer and below 10; `pytest-asyncio` is 1.5.0 or newer and below 2 to support pytest 9. The hash lock changes only these two package versions and hashes. HTTPX 0.29.0 and HTTPCore 1.0.9 remain unchanged. The Linux-only uvloop lock marker is preserved.
+- Windows local verification passed 152 backend tests, 36 MCP network security tests, 5 authentication tests, 13 frontend tests, and the production build. Linux execution was unavailable locally (WSL distro enumeration denied; Docker daemon unavailable); hosted Ubuntu CI remains required to verify Linux behavior.

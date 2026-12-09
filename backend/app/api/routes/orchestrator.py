@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
-
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
@@ -424,6 +424,24 @@ class ReviewRunRequest(BaseModel):
     run_tests: bool = True
 
 
+def _is_foreign_absolute_path(raw_path: str, *, host_os: str | None = None) -> bool:
+    """Reject absolute path syntax from another OS before native resolution.
+
+    pathlib interprets a Windows drive path such as ``C:/work`` as a relative
+    path on POSIX. If the process cwd is an allowed root, that can turn an
+    unauthorized foreign path into an apparently authorized local path.
+    """
+    windows_path = PureWindowsPath(raw_path)
+    host_os = host_os or os.name
+    if host_os == "nt":
+        if windows_path.drive and not windows_path.is_absolute():
+            return True
+        # A POSIX-rooted path has no drive and is not a Windows absolute path.
+        return PurePosixPath(raw_path).is_absolute() and not windows_path.drive
+    # Includes drive-qualified and UNC paths, including drive-relative forms.
+    return bool(windows_path.drive)
+
+
 @router.post(
     "/reviews",
     response_model=ReviewReport,
@@ -437,6 +455,11 @@ async def run_code_review(
 ) -> ReviewReport:
     ws_root: Path | None = None
     if request.workspace_path:
+        if _is_foreign_absolute_path(request.workspace_path):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Requested workspace_path is outside permitted workspace/project boundaries",
+            )
         candidate = Path(request.workspace_path).resolve()
         allowed_roots = (
             settings.workspace_dir.resolve(),

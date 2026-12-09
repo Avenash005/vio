@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -522,7 +523,9 @@ async def test_scheduler_qa_remediation_and_api_integration(
         violet_workspace_dir=tmp_path / "ws",
         openai_api_key="sk-test-api",
     )
-    settings = build_app_settings(project_root=project_root, env_settings=env)
+    isolated_project_root = tmp_path / "review-project-root"
+    shutil.copytree(project_root / "config", isolated_project_root / "config")
+    settings = build_app_settings(project_root=isolated_project_root, env_settings=env)
     agent_registry = AgentRegistry.from_yaml(settings.agents_config_path)
     model_registry = ModelRegistry.from_yaml(settings.models_config_path)
     resolver = CredentialResolver(env)
@@ -633,12 +636,38 @@ async def test_scheduler_qa_remediation_and_api_integration(
             command_store=store,
         )
         with TestClient(app) as client:
-            # Traversal outside workspace rejected with 403
-            r_forbid = client.post(
-                "/api/v1/orchestrator/reviews",
-                json={"workspace_path": "C:/Windows/System32", "run_tests": False},
-            )
-            assert r_forbid.status_code == 403
+            # Each destination is outside both configured roots. Keep the
+            # test independent of the host OS and the checkout's absolute path.
+            outside_workspace = tmp_path / "outside-workspace"
+            outside_workspace.mkdir()
+            outside_workspace = outside_workspace.resolve()
+            assert not outside_workspace.is_relative_to(settings.workspace_dir.resolve())
+            assert not outside_workspace.is_relative_to(settings.project_root.resolve())
+            unauthorized_paths = [
+                str(outside_workspace),
+                str(settings.workspace_dir / ".." / "outside-workspace"),
+                "C:/Windows/System32",
+                "/foreign-platform/absolute/workspace",
+            ]
+
+            # A symlink placed inside the workspace must not grant access to
+            # its outside target. Some Windows runners do not permit symlink
+            # creation without elevated privileges, so include it where the
+            # host supports ordinary unprivileged directory symlinks.
+            symlink_escape = settings.workspace_dir / "outside-link"
+            try:
+                symlink_escape.symlink_to(outside_workspace, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                unauthorized_paths.append(str(symlink_escape))
+
+            for unauthorized_path in unauthorized_paths:
+                r_forbid = client.post(
+                    "/api/v1/orchestrator/reviews",
+                    json={"workspace_path": unauthorized_path, "run_tests": False},
+                )
+                assert r_forbid.status_code == 403, unauthorized_path
 
             r_ok = client.post(
                 "/api/v1/orchestrator/reviews",
