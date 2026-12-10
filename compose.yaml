@@ -1,0 +1,82 @@
+name: violet-orchestrator
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      VIOLET_ENV: production
+      VIOLET_HOST: 0.0.0.0
+      VIOLET_PORT: 8000
+      VIOLET_CONFIG_DIR: /app/config
+      VIOLET_WORKSPACE_DIR: /violet/workspace
+      VIOLET_LOG_DIR: /violet/logs
+      VIOLET_DB_PATH: /violet/data/violet_orchestrator.db
+      VIOLET_API_TOKEN: ${VIOLET_API_TOKEN:?Set VIOLET_API_TOKEN in deploy/.env.production}
+      VIOLET_PUBLIC_ORIGIN: ${VIOLET_PUBLIC_ORIGIN:?Set VIOLET_PUBLIC_ORIGIN to the public HTTPS origin}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      VIOLET_OLLAMA_BASE_URL: ${VIOLET_OLLAMA_BASE_URL:-}
+    volumes:
+      - vio-data:/violet
+    networks:
+      - vio-internal
+    expose:
+      - "8000"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${VIO_HTTP_PORT:-8080}:8080"
+    networks:
+      - vio-internal
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,size=32m,uid=101,gid=101
+      - /var/run:rw,noexec,nosuid,size=8m,uid=101,gid=101
+      - /tmp:rw,noexec,nosuid,size=16m
+
+networks:
+  vio-internal:
+    driver: bridge
+
+volumes:
+  vio-data:

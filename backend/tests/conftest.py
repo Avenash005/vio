@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import httpx
@@ -12,6 +14,40 @@ from app.agents.registry import AgentRegistry
 from app.core.config import AppSettings, EnvSettings, build_app_settings
 from app.models.ollama import OllamaClient
 from app.models.registry import ModelRegistry
+from tests.runtime_isolation import isolated_test_environment
+
+
+_ISOLATED_ENV_NAMES = tuple(field_name.upper() for field_name in EnvSettings.model_fields)
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Prevent checkout dotenv and inherited VIO credentials from reaching tests.
+
+    This hook runs before test modules are imported, including the module-level
+    ``app = create_app()`` construction in ``app.main``. Live-server tests also
+    disable dotenv explicitly before importing the application module.
+    """
+    EnvSettings.model_config = {**EnvSettings.model_config, "env_file": None}
+    for env_name in _ISOLATED_ENV_NAMES:
+        os.environ.pop(env_name, None)
+
+    # app.main constructs a module-level app during test collection. Point its
+    # SQLite, workspace, and log paths at a unique OS temp root before imports.
+    bootstrap_root = Path(tempfile.mkdtemp(prefix="vio-pytest-bootstrap-")).resolve()
+    checkout_root = Path(__file__).resolve().parents[2]
+    os.environ.update(isolated_test_environment(checkout_root, bootstrap_root))
+
+
+@pytest.fixture(autouse=True)
+def isolate_external_configuration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clear workstation settings and give implicit runtime paths per-test roots."""
+    for env_name in _ISOLATED_ENV_NAMES:
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("VIOLET_WORKSPACE_DIR", str(tmp_path / "default-workspace"))
+    monkeypatch.setenv("VIOLET_LOG_DIR", str(tmp_path / "default-logs"))
+    monkeypatch.setenv("VIOLET_DB_PATH", str(tmp_path / "default-data" / "violet-test.db"))
 
 
 @pytest.fixture(scope="session")

@@ -19,6 +19,183 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  container-smoke:
+    name: Container build and deployment smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create isolated synthetic deployment inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/vio-compose"
+          mkdir -p "$RUNNER_TEMP/vio-compose/certs"
+          mkdir -p "$RUNNER_TEMP/vio-compose/backup-export"
+          chmod 0777 "$RUNNER_TEMP/vio-compose/backup-export"
+          runner_uid=$(id -u)
+          runner_gid=$(id -g)
+          token=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')
+          printf '%s\n' \
+            "VIOLET_API_TOKEN=$token" \
+            'VIOLET_PUBLIC_ORIGIN=https://127.0.0.1:18443' \
+            'VIO_HTTP_PORT=18080' \
+            "VIO_CI_UID=$runner_uid" \
+            "VIO_CI_GID=$runner_gid" \
+            > "$RUNNER_TEMP/vio-compose/ci.env"
+          printf 'VIOLET_API_TOKEN=%s\n' "$token" >> "$GITHUB_ENV"
+          unset token
+          openssl req -x509 -nodes -newkey rsa:2048 \
+            -keyout "$RUNNER_TEMP/vio-compose/certs/violet.key" \
+            -out "$RUNNER_TEMP/vio-compose/certs/violet.crt" -days 1 \
+            -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,digitalSignature,keyEncipherment' \
+            >/dev/null 2>&1
+          cat > "$RUNNER_TEMP/vio-compose/tls.conf" <<'NGINX'
+          server {
+              listen 8443 ssl;
+              server_name _;
+              ssl_certificate /etc/nginx/certs/violet.crt;
+              ssl_certificate_key /etc/nginx/certs/violet.key;
+              location / {
+                  proxy_pass http://frontend:8080;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_buffering off;
+                  proxy_cache off;
+                  proxy_read_timeout 1h;
+                  proxy_send_timeout 1h;
+              }
+          }
+          NGINX
+          cat > "$RUNNER_TEMP/vio-compose/override.yaml" <<YAML
+          services:
+            backend:
+              volumes:
+                - type: bind
+                  source: $RUNNER_TEMP/vio-compose/backup-export
+                  target: /test-backup
+            tls-proxy:
+              image: nginx:1.28-alpine
+              user: "${VIO_CI_UID}:${VIO_CI_GID}"
+              depends_on:
+                frontend:
+                  condition: service_healthy
+              ports:
+                - 127.0.0.1:18443:8443
+              networks:
+                - vio-internal
+              volumes:
+                - type: bind
+                  source: $RUNNER_TEMP/vio-compose/tls.conf
+                  target: /etc/nginx/conf.d/default.conf
+                  read_only: true
+                - type: bind
+                  source: $RUNNER_TEMP/vio-compose/certs
+                  target: /etc/nginx/certs
+                  read_only: true
+              init: true
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              read_only: true
+              tmpfs:
+                - /var/cache/nginx:rw,noexec,nosuid,size=8m,mode=1777,uid=${VIO_CI_UID},gid=${VIO_CI_GID}
+                - /var/run:rw,noexec,nosuid,size=8m,mode=1777,uid=${VIO_CI_UID},gid=${VIO_CI_GID}
+                - /tmp:rw,noexec,nosuid,size=8m,mode=1777,uid=${VIO_CI_UID},gid=${VIO_CI_GID}
+          YAML
+
+      - name: Validate Compose and build images
+        run: |
+          project="vio-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker compose -p "$project" -f compose.yaml -f "$RUNNER_TEMP/vio-compose/override.yaml" --env-file "$RUNNER_TEMP/vio-compose/ci.env" config --quiet
+          docker compose -p "$project" -f compose.yaml -f "$RUNNER_TEMP/vio-compose/override.yaml" --env-file "$RUNNER_TEMP/vio-compose/ci.env" build
+
+      - name: Start isolated stack and check health, routing, and auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="vio-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          envfile="$RUNNER_TEMP/vio-compose/ci.env"
+          compose=(docker compose -p "$project" -f compose.yaml -f "$RUNNER_TEMP/vio-compose/override.yaml" --env-file "$envfile")
+          "${compose[@]}" up -d --wait --wait-timeout 120
+          curl --fail --silent http://127.0.0.1:18080/health >/dev/null
+          curl --fail --silent http://127.0.0.1:18080/ | grep -q '<div id="root">'
+          VIOLET_SMOKE_SESSION_FILE="$RUNNER_TEMP/vio-compose/session-cookie.txt" \
+            python scripts/container_smoke.py https://127.0.0.1:18443 "$RUNNER_TEMP/vio-compose/violet.crt" "$RUNNER_TEMP/vio-compose/session-cookie.txt"
+          for service in backend frontend tls-proxy; do
+            id=$("${compose[@]}" ps -q "$service")
+            docker inspect "$id" | python -c 'import json,sys; c=json.load(sys.stdin)[0]; assert not c["HostConfig"]["Privileged"]; assert c["HostConfig"]["ReadonlyRootfs"]; assert c["HostConfig"]["CapDrop"] == ["ALL"]; assert c["HostConfig"]["SecurityOpt"] and "no-new-privileges:true" in c["HostConfig"]["SecurityOpt"]'
+          done
+          docker inspect -f '{{json .NetworkSettings.Ports}}' "${project}-backend-1" | python -c 'import json,sys; p=json.load(sys.stdin); assert not any(v for values in p.values() if values for v in values)'
+          for service in frontend tls-proxy; do
+            id=$("${compose[@]}" ps -q "$service")
+            docker inspect "$id" | python -c 'import json,sys; c=json.load(sys.stdin)[0]; ports=c["NetworkSettings"]["Ports"]; assert all(not binds or all(b["HostIp"] == "127.0.0.1" for b in binds) for binds in ports.values())'
+          done
+          docker inspect -f '{{.Config.User}}' "${project}-backend-1" | grep -qx '10001:10001'
+          docker inspect -f '{{.Config.User}}' "${project}-frontend-1" | grep -qx '101:101'
+          docker inspect -f '{{.Config.User}}' "${project}-tls-proxy-1" | grep -qx "$VIO_CI_UID:$VIO_CI_GID"
+          docker compose "${compose[@]:2}" exec -T backend python -c "import sqlite3; s=sqlite3.connect('/violet/data/violet_orchestrator.db'); d=sqlite3.connect('/test-backup/vio-backup.db'); s.backup(d); assert d.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; d.close(); s.close()"
+          python - "$RUNNER_TEMP/vio-compose/backup-export/vio-backup.db" <<'PY'
+          import sqlite3, sys
+          db = sqlite3.connect(sys.argv[1])
+          assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+          row = db.execute("SELECT value_json FROM shared_context WHERE context_id=? AND key=?", ("phase12f-synthetic-recovery", "recovery-marker")).fetchone()
+          assert row and "violet-phase12f-synthetic-backup-restore-marker" in row[0]
+          db.close()
+          PY
+          "${compose[@]}" stop --timeout 45 backend
+          "${compose[@]}" logs --no-color backend | grep -q 'Shutting down Violet Orchestrator'
+          test "$(docker inspect -f '{{.State.ExitCode}}' "${project}-backend-1")" = 143
+          "${compose[@]}" up -d --no-deps --wait --wait-timeout 120 backend
+          VIOLET_SMOKE_SESSION_FILE="$RUNNER_TEMP/vio-compose/session-cookie.txt" \
+            python scripts/container_smoke.py --check-restart https://127.0.0.1:18443 "$RUNNER_TEMP/vio-compose/violet.crt"
+          restore="vio-ci-restore-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          restore_env="$RUNNER_TEMP/vio-compose/restore.env"
+          printf 'VIOLET_API_TOKEN=%s\nVIOLET_PUBLIC_ORIGIN=https://127.0.0.1:18443\nVIO_HTTP_PORT=18081\n' "$VIOLET_API_TOKEN" > "$restore_env"
+          cat > "$RUNNER_TEMP/vio-compose/restore.override.yaml" <<YAML
+          services:
+            backend:
+              image: ${project}-backend:latest
+              volumes:
+                - type: bind
+                  source: $RUNNER_TEMP/vio-compose/backup-export/vio-backup.db
+                  target: /test-backup/vio-backup.db
+                  read_only: true
+            frontend:
+              image: ${project}-frontend:latest
+          YAML
+          restore_compose=(docker compose -p "$restore" -f compose.yaml -f "$RUNNER_TEMP/vio-compose/restore.override.yaml" --env-file "$restore_env")
+          "${restore_compose[@]}" run --rm --no-deps backend python -c "import shutil,sqlite3; shutil.copyfile('/test-backup/vio-backup.db','/violet/data/violet_orchestrator.db'); c=sqlite3.connect('/violet/data/violet_orchestrator.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; r=c.execute('SELECT value_json FROM shared_context WHERE context_id=? AND key=?',('phase12f-synthetic-recovery','recovery-marker')).fetchone(); assert r and 'violet-phase12f-synthetic-backup-restore-marker' in r[0]; c.close()"
+          "${restore_compose[@]}" up --no-build -d --wait --wait-timeout 120 backend frontend
+          python scripts/container_smoke.py --check-record http://127.0.0.1:18081
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+
+      - name: Stop and remove only this synthetic deployment
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="vio-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          restore="vio-ci-restore-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ -f "$RUNNER_TEMP/vio-compose/ci.env" ]]; then
+            docker compose -p "$project" -f compose.yaml -f "$RUNNER_TEMP/vio-compose/override.yaml" --env-file "$RUNNER_TEMP/vio-compose/ci.env" down --volumes --remove-orphans || true
+          fi
+          if [[ -f "$RUNNER_TEMP/vio-compose/restore.env" && -f "$RUNNER_TEMP/vio-compose/restore.override.yaml" ]]; then
+            docker compose -p "$restore" -f compose.yaml -f "$RUNNER_TEMP/vio-compose/restore.override.yaml" --env-file "$RUNNER_TEMP/vio-compose/restore.env" down --volumes --remove-orphans || true
+          fi
+
   backend:
     name: Backend (${{ matrix.os }})
     strategy:

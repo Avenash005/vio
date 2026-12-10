@@ -964,14 +964,17 @@ def test_live_uvicorn_restart_recovers_tasks_and_preserves_approvals(
     env["VIOLET_WORKSPACE_DIR"] = str(ws_dir)
     env["VIOLET_LOG_DIR"] = str(log_dir)
     env["VIOLET_OLLAMA_BASE_URL"] = "http://127.0.0.1:19999"
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(project_root / "backend"), str(project_root / "backend" / "tests"), env.get("PYTHONPATH", "")]
+    ).rstrip(os.pathsep)
 
     cmd = [
         sys.executable,
         "-m",
         "uvicorn",
-        "app.main:app",
+        "isolated_server:app",
         "--app-dir",
-        "backend",
+        str(project_root / "backend" / "tests"),
         "--host",
         "127.0.0.1",
         "--port",
