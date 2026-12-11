@@ -53,6 +53,7 @@ jobs:
             "VIO_CI_UID=$runner_uid" \
             "VIO_CI_GID=$runner_gid" \
             > "$RUNNER_TEMP/vio-compose/ci.env"
+          echo "::add-mask::${token}"
           printf 'VIOLET_API_TOKEN=%s\n' "$token" >> "$GITHUB_ENV"
           unset token
           openssl req -x509 -nodes -newkey rsa:2048 \
@@ -137,7 +138,7 @@ jobs:
           curl --fail --silent http://127.0.0.1:18080/health >/dev/null
           curl --fail --silent http://127.0.0.1:18080/ | grep -q '<div id="root">'
           VIOLET_SMOKE_SESSION_FILE="$RUNNER_TEMP/vio-compose/session-cookie.txt" \
-            python scripts/container_smoke.py https://127.0.0.1:18443 "$RUNNER_TEMP/vio-compose/violet.crt" "$RUNNER_TEMP/vio-compose/session-cookie.txt"
+            python scripts/container_smoke.py https://127.0.0.1:18443 "$RUNNER_TEMP/vio-compose/certs/violet.crt" "$RUNNER_TEMP/vio-compose/session-cookie.txt"
           for service in backend frontend tls-proxy; do
             id=$("${compose[@]}" ps -q "$service")
             docker inspect "$id" | python -c 'import json,sys; c=json.load(sys.stdin)[0]; assert not c["HostConfig"]["Privileged"]; assert c["HostConfig"]["ReadonlyRootfs"]; assert c["HostConfig"]["CapDrop"] == ["ALL"]; assert c["HostConfig"]["SecurityOpt"] and "no-new-privileges:true" in c["HostConfig"]["SecurityOpt"]'
@@ -164,7 +165,7 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}' "${project}-backend-1")" = 143
           "${compose[@]}" up -d --no-deps --wait --wait-timeout 120 backend
           VIOLET_SMOKE_SESSION_FILE="$RUNNER_TEMP/vio-compose/session-cookie.txt" \
-            python scripts/container_smoke.py --check-restart https://127.0.0.1:18443 "$RUNNER_TEMP/vio-compose/violet.crt"
+            python scripts/container_smoke.py --check-restart https://127.0.0.1:18443 "$RUNNER_TEMP/vio-compose/certs/violet.crt"
           restore="vio-ci-restore-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           restore_env="$RUNNER_TEMP/vio-compose/restore.env"
           printf 'VIOLET_API_TOKEN=%s\nVIOLET_PUBLIC_ORIGIN=https://127.0.0.1:18443\nVIO_HTTP_PORT=18081\n' "$VIOLET_API_TOKEN" > "$restore_env"
