@@ -1,9 +1,11 @@
 # Phase 12F consolidated verification
 
+> **Phase 12G addendum (2026-12-11):** The previously pending hosted workflow completed successfully. GitHub Actions run [48848135386](https://github.com/Avenash005/vio/actions/runs/48848135386), on commit `3e6259f73e94a1094dab68ee900140646aaf4a41`, completed all six jobs: Windows and Ubuntu backend, frontend tests/build, dependency audit, secret scan, and container deployment smoke. This adds hosted CI evidence only; it does not establish public production deployment. Current final local release-review results are recorded in [PHASE12G_RELEASE_READINESS.md](PHASE12G_RELEASE_READINESS.md). The phase narrative below preserves the status as it stood at the time it was written.
+
 **Project:** Violet Orchestrator (VIO)  
 **Branch:** `phase-12/production-readiness`  
 **Verification date:** 2026-12-11  
-**Verdict:** **READY FOR HOSTED CI.** The frontend test issue is fixed, local regressions and audits pass, and isolated container, HTTPS, restart, backup, and restoration checks pass. The updated GitHub Actions smoke job is locally syntax checked; its hosted run is pending.
+**Verdict at original report time:** **READY FOR HOSTED CI.** The frontend test issue was fixed, local regressions and audits passed, and isolated container, HTTPS, restart, backup, and restoration checks passed. Hosted status was pending when this report was authored; the Phase 12G addendum above records its successful completion.
 
 ## Overview test root cause and fix
 

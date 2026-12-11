@@ -32,7 +32,7 @@ def test_health_endpoints(
         assert data["status"] == "ok"
         assert data["service"] == "Violet Orchestrator"
         assert data["organization"] == "Violet Star"
-        assert data["phase"] == 6
+        assert data["phase"] == 12
         assert data["agents_registered"] == 13
         assert data["providers_registered"] == 5
         assert data["models_configured"] == 9

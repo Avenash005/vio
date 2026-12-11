@@ -110,7 +110,7 @@ export function DashboardLayout() {
           <div className="flex items-center justify-between">
             <span>Version</span>
             <span className="font-mono text-slate-200">
-              v{healthQuery.data?.version ?? "0.6.0"}
+              v{healthQuery.data?.version ?? "0.7.0"}
             </span>
           </div>
           <div className="mt-1.5 flex items-center justify-between">

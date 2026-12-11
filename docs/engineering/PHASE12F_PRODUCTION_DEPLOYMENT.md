@@ -90,7 +90,7 @@ The Compose deployment intentionally delegates public TLS to a trusted, operator
 
 Known constraints: TLS termination is delegated to an operator-managed trusted proxy; Compose itself does not configure certificates or serve public HTTPS. Process-local auth sessions require a single backend instance. Container bridge networking does not replace host firewall egress policy. The Python and Node image tags are version-pinned, but are not pinned by digest; the Debian `git` OS package is installed from the current Bookworm package repository and is not snapshot-pinned. The backend uses the default SQLite journal configuration and must remain on a single host/local volume with appropriate backup procedures; shared network filesystems are not certified.
 
-The consolidated [Phase 12F verification report](PHASE12F_VERIFICATION.md) records historical 12F.3 evidence and the final local container, restoration, audit, and regression results.
+The [Phase 12F verification report](PHASE12F_VERIFICATION.md) contains historical phase evidence and a Phase 12G addendum recording the completed hosted run. Current local release-review results are in [PHASE12G_RELEASE_READINESS.md](PHASE12G_RELEASE_READINESS.md).
 
 The shared backend lock includes pytest and its test-only dependencies. The production backend image installs that hash-verified lock and then removes `pytest`, `pytest-asyncio`, `colorama`, `iniconfig`, `packaging`, `pluggy`, and `pygments`; `pip check` passed in the resulting image. The frontend runtime contains only Nginx and compiled assets, without Node.js or npm.
 
