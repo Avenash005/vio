@@ -141,7 +141,7 @@ def test_application_bootstrap_does_not_touch_simulated_checkout_runtime(
         "assert app.state.settings.db_path == Path(__import__('os').environ['VIOLET_DB_PATH']).resolve()"
     )
     completed = subprocess.run(
-        [str(project_root / ".venv" / "Scripts" / "python.exe"), "-c", script],
+        [sys.executable,"-c",script],
         cwd=checkout,
         env=child_env,
         capture_output=True,

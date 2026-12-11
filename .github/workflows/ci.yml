@@ -40,6 +40,11 @@ jobs:
           chmod 0777 "$RUNNER_TEMP/vio-compose/backup-export"
           runner_uid=$(id -u)
           runner_gid=$(id -g)
+          export VIO_CI_UID="$runner_uid"
+          export VIO_CI_GID="$runner_gid"
+          
+          printf "VIO_CI_UID=%s\n" "$VIO_CI_UID" >> "$GITHUB_ENV"
+          printf "VIO_CI_GID=%s\n" "$VIO_CI_GID" >> "$GITHUB_ENV"
           token=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')
           printf '%s\n' \
             "VIOLET_API_TOKEN=$token" \
