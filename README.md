@@ -3,7 +3,7 @@
 Violet Orchestrator is a single-operator AI engineering platform that coordinates configured local and cloud language models with specialized agents. It supports planning and execution of engineering tasks, controlled tool use, QA and code review, isolated repository worktrees, and approval-gated GitHub operations.
 
 **Organization:** Violet Star  
-**Release line:** `0.7.0` (recommended; pre-1.0)
+**Release line:** `0.7.1` (pre-1.0)
 **Project milestone:** Phase 12 production-readiness review
 
 ## Architecture

@@ -268,7 +268,7 @@ describe("Multi-AI Command Space UI", () => {
             status: "ok",
             service: "Violet Orchestrator",
             organization: "Violet Star",
-            version: "0.7.0",
+            version: "0.7.1",
             phase: 12,
             environment: "development",
             timestamp_utc: "2026-12-05T12:00:00Z",

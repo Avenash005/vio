@@ -15,7 +15,7 @@ export const DEMO_HEALTH: HealthResponse = {
   status: "ok",
   service: "Violet Orchestrator (Demo Mode)",
   organization: "Violet Star",
-  version: "0.7.0",
+  version: "0.7.1",
   phase: 12,
   environment: "demo",
   timestamp_utc: "2026-12-05T18:00:00Z",

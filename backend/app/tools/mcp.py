@@ -391,7 +391,7 @@ class StdioMCPTransport(MCPTransport):
                     "params": {
                         "protocolVersion": "2024-11-05",
                         "capabilities": {},
-                        "clientInfo": {"name": "violet-orchestrator", "version": "0.7.0"},
+                        "clientInfo": {"name": "violet-orchestrator", "version": "0.7.1"},
                     },
                 }
             )

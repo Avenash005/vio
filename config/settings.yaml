@@ -1,7 +1,7 @@
 platform:
   name: "Violet Orchestrator"
   organization: "Violet Star"
-  version: "0.7.0"
+  version: "0.7.1"
   phase: 12
   environment: "development"
 
