@@ -32,10 +32,10 @@ def test_health_endpoints(
         assert data["status"] == "ok"
         assert data["service"] == "Violet Orchestrator"
         assert data["organization"] == "Violet Star"
-        assert data["phase"] == 6
-        assert data["agents_registered"] == 9
+        assert data["phase"] == 12
+        assert data["agents_registered"] == 13
         assert data["providers_registered"] == 5
-        assert data["models_configured"] == 6
+        assert data["models_configured"] == 9
 
 
 def test_system_endpoint(
@@ -75,7 +75,7 @@ def test_agents_endpoints(
 
     list_resp = client.get("/api/v1/agents")
     assert list_resp.status_code == 200
-    assert list_resp.json()["count"] == 9
+    assert list_resp.json()["count"] == 13
 
     filtered = client.get("/api/v1/agents", params={"capability": "pytest"})
     assert filtered.status_code == 200

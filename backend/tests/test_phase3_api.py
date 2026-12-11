@@ -103,7 +103,7 @@ def test_phase3_orchestrator_endpoints_end_to_end(project_root: Path, tmp_path: 
         # 1. Agent real-time status and orchestrator slot status
         agents_status = client.get("/api/v1/agents/status")
         assert agents_status.status_code == 200
-        assert agents_status.json()["count"] == 9
+        assert agents_status.json()["count"] == 13
         assert agents_status.json()["max_concurrent_slots"] == 5
 
         orch_status = client.get("/api/v1/orchestrator/status")

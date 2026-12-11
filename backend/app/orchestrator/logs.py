@@ -1,37 +1,31 @@
-"""Structured, secret-redacted agent execution log store."""
+"""Structured, secret-redacted agent execution log store with optional SQLite persistence."""
 
 from __future__ import annotations
 
 import asyncio
-import re
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from app.orchestrator.schemas import ExecutionLogEntry
-
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(sk-[A-Za-z0-9_\-]{12,})"),
-    re.compile(r"(ghp_[A-Za-z0-9]{16,})"),
-    re.compile(r"(AIza[0-9A-Za-z\-_]{20,})"),
-    re.compile(r"(Bearer\s+[A-Za-z0-9\-._~+/]+=*)", re.IGNORECASE),
-)
+from app.tools.audit import _redact_string
 
 
 def _redact(text: str) -> str:
-    redacted = text
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    return _redact_string(text)
 
 
 class ExecutionLogStore:
-    """In-memory bounded log store for task and agent execution events."""
+    """In-memory bounded log store for task and agent execution events, backed optionally by SQLite."""
 
-    def __init__(self, max_entries: int = 5000) -> None:
+    def __init__(self, max_entries: int = 5000, *, command_store: Any | None = None) -> None:
         self._max_entries = max_entries
+        self._command_store = command_store
         self._lock = asyncio.Lock()
         self._entries: list[ExecutionLogEntry] = []
+
+    def set_command_store(self, command_store: Any) -> None:
+        self._command_store = command_store
 
     async def record(
         self,
@@ -51,14 +45,28 @@ class ExecutionLogStore:
             agent_id=agent_id,
             slot_id=slot_id,
             level=level,
-            event=event,
+            event=_redact(event),
             detail=_redact(detail),
         )
         async with self._lock:
             self._entries.append(entry)
             if len(self._entries) > self._max_entries:
                 self._entries = self._entries[-self._max_entries :]
-            return entry
+        if self._command_store is not None:
+            try:
+                await self._command_store.record_execution_log(
+                    log_id=entry.id,
+                    task_id=entry.task_id,
+                    agent_id=entry.agent_id,
+                    event=entry.event,
+                    detail=entry.detail,
+                    level=entry.level,
+                    metadata={"slot_id": entry.slot_id} if entry.slot_id else {},
+                    timestamp_utc=entry.timestamp_utc,
+                )
+            except Exception:
+                pass
+        return entry
 
     async def list_logs(
         self,

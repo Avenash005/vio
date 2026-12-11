@@ -1,134 +1,96 @@
-# Violet Orchestrator
+# Violet Orchestrator (VIO)
+
+Violet Orchestrator is a single-operator AI engineering platform that coordinates configured local and cloud language models with specialized agents. It supports planning and execution of engineering tasks, controlled tool use, QA and code review, isolated repository worktrees, and approval-gated GitHub operations.
 
 **Organization:** Violet Star  
-**Category:** Multi-Model, Multi-Agent AI Engineering Platform  
-**Current Phase:** Phase 6 — Frontend Dashboard
+**Release line:** `0.7.0` (recommended; pre-1.0)
+**Project milestone:** Phase 12 production-readiness review
 
-Violet Orchestrator is an independent AI engineering platform designed to coordinate multiple local and cloud AI models alongside specialized engineering agents to plan, implement, test, review, and prepare software changes.
+## Architecture
 
-## Project Structure
+The application has two parts:
 
-```text
-.
-├── backend/
-│   ├── app/
-│   │   ├── api/            # FastAPI routers, dependencies, and REST endpoints
-│   │   ├── agents/         # Agent schemas and YAML-backed AgentRegistry
-│   │   ├── core/           # Config loader, secret-redacting logging, system/GPU telemetry
-│   │   ├── github/         # GitHub API client, local GitOps, worktree PR workflow, approval gates
-│   │   ├── models/         # Provider adapters, ModelRegistry, ModelRouter, ModelGateway
-│   │   ├── orchestrator/   # Scheduler (5 slots), Chief Coordinator, runtime, context, messaging, worktrees
-│   │   ├── storage/        # SQLite persistence and schema migrations (projects, chats, model assignments)
-│   │   ├── tools/          # ToolRegistry, ToolExecutor, audit logs, FS/Terminal/Browser/Git/MCP tools
-│   │   └── main.py         # FastAPI application factory
-│   ├── tests/              # Pytest unit and API integration tests
-│   ├── pytest.ini
-│   └── requirements.txt
-├── config/
-│   ├── agents.yaml         # 9 specialized agent definitions & least-privilege policies
-│   ├── mcp.yaml            # MCP server configurations (built-in, GitHub, Filesystem, Git, Playwright, etc.)
-│   ├── models.yaml         # 5 model providers & configurable model profiles
-│   └── settings.yaml       # Platform, concurrency, hardware budget, & security defaults
-├── docs/
-│   ├── phase-1-architecture.md
-│   ├── phase-2-model-infrastructure.md
-│   ├── phase-3-agent-engine.md
-│   ├── phase-4-tools-and-mcp.md
-│   ├── phase-5-github-engine.md
-│   └── phase-6-frontend-dashboard.md
-├── frontend/               # React + TypeScript + Vite + Tailwind Violet Star Dashboard
-├── logs/                   # Runtime logs (gitignored)
-├── workspace/              # Isolated agent worktrees (gitignored)
-├── .env.example
-└── .gitignore
+- **Backend:** Python 3.12.10 and FastAPI. YAML configuration defines agents, providers, and policy. The model gateway and router connect providers; the orchestrator runs a bounded five-slot scheduler; tools are registered and permission checked; SQLite stores projects, conversations, tasks, approvals, and execution records. Git worktrees isolate repository tasks.
+- **Dashboard:** React, TypeScript, and Vite assets served by Nginx in the production container. REST and server-sent events use the same origin through Nginx.
+- **Persistence:** SQLite database, workspace files/repositories, and application log files live in separate directories. The Compose deployment stores all three in a named data volume.
+
+## Capabilities
+
+- Configure multiple local and hosted model providers, discover available models, route inference by capability and resource constraints, stream results, and track in-memory usage.
+- Coordinate the registered specialized agents through tasks, shared context, messaging, pause/resume/cancel, approvals, QA remediation, and evidence-backed code review.
+- Use policy-checked filesystem, terminal, browser, Git, and MCP tools with audit logging and approval gates for sensitive operations.
+- Inspect and manage GitHub repositories, branches, pull requests, issues, reviews, and publication workflows. GitHub writes are disabled by default and require explicit policy and approval.
+- Use the dashboard for system status, agents, models, tasks, Command Space, tools, GitHub workflows, and live execution events.
+
+Provider credentials and GitHub access are optional. External provider calls, GitHub changes, and local model availability depend on operator configuration. The project does not include a hosted multi-user service, per-user RBAC, or managed public deployment.
+
+## Local installation
+
+Requirements: Python 3.12.10 and Node.js 22.18.0. In PowerShell from the repository root:
+
+```powershell
+uv venv .venv --python 3.12.10
+uv pip install --python .\.venv\Scripts\python.exe --require-hashes -r backend\requirements.lock.txt
+Copy-Item .env.example .env
 ```
 
-## Quick Start (Backend)
+Keep `.env` private. Add only credentials for providers you intend to use. For local loopback development, start the backend and dashboard in separate terminals:
 
-1. Create or activate the Python virtual environment and install dependencies:
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
 
-   ```powershell
-   uv venv .venv --python 3.12
-   uv pip install --python .\.venv\Scripts\python.exe -r backend\requirements.txt
-   ```
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
 
-2. Copy `.env.example` to `.env` if custom overrides or API keys are needed (never commit `.env`).
+Open the Vite URL printed in the frontend terminal. Its development proxy forwards `/api` and `/health` to the backend. Local loopback development may run without an API token; this mode is for a trusted single-user machine only. Use `D:\orch\.venv\Scripts\python.exe -m pytest backend\tests -c backend\pytest.ini -q` and, from `frontend\`, `npm test` and `npm run build` to run checks.
 
-3. Start the FastAPI backend:
+## Authentication and network security
 
-   ```powershell
-   .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
-   ```
+Loopback development can omit `VIOLET_API_TOKEN`. VIO requires a non-empty token and HTTPS `VIOLET_PUBLIC_ORIGIN` when running in production, binding beyond loopback, or enabling required authentication. The browser login exchanges the operator token for an HttpOnly, Secure production cookie; cookie-authenticated writes enforce Origin and CSRF checks. API clients can use the bearer token. Production sessions are process-local and are revoked when the backend restarts. VIO supports one backend process; do not scale workers or replicas.
 
-4. Run the automated test suite:
+Never expose the backend port directly. Production Compose publishes the frontend on loopback only; place a trusted TLS reverse proxy in front of it. Restrict outbound traffic at the host/firewall when needed. HTTP MCP destinations are subject to public-address validation and DNS pinning; configure MCP servers only in operator-controlled `config/mcp.yaml`. See [the threat model](docs/security/THREAT_MODEL.md), [authentication controls](docs/security/PHASE12C_AUTHENTICATION.md), and [MCP network policy](docs/security/PHASE12B_MCP_NETWORK_SECURITY.md).
 
-   ```powershell
-   .\.venv\Scripts\python.exe -m pytest backend\tests -c backend\pytest.ini -v
-   ```
+## Docker deployment
 
-## Quick Start (Frontend Dashboard)
+Use Docker Engine and Compose v2.39 or newer. Follow the full [production deployment guide](docs/engineering/PHASE12F_PRODUCTION_DEPLOYMENT.md). The short setup is:
 
-1. Install frontend dependencies:
+```powershell
+Copy-Item deploy\production.env.example deploy\.env.production
+D:\orch\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
+# Set VIOLET_API_TOKEN and the exact public HTTPS VIOLET_PUBLIC_ORIGIN in deploy\.env.production.
+docker compose --env-file deploy\.env.production config --quiet
+docker compose --env-file deploy\.env.production up -d --build
+docker compose --env-file deploy\.env.production ps
+```
 
-   ```powershell
-   cd frontend
-   npm install
-   ```
+The environment file must remain private and outside the image. Compose keeps the backend on its private network without a host port, binds the frontend to `127.0.0.1`, and uses non-root containers with read-only roots, dropped capabilities, and `no-new-privileges`. The operator-managed reverse proxy supplies public TLS. The deployment has no automatic image publishing or public deployment workflow. Production deployment to a public environment has not been verified.
 
-2. Optional environment configuration (`frontend/.env.example`):
-   - Leave `VITE_API_BASE_URL` unset when running `npm run dev` (Vite proxies `/api` and `/health` to `http://127.0.0.1:8000`).
-   - Set `VITE_API_BASE_URL=http://127.0.0.1:8000` when serving the production bundle separately.
+## Backup and restoration
 
-3. Start the Vite development server (with the FastAPI backend running on port `8000`):
+Back up the live SQLite database with SQLite's online backup API; copying the active database file can omit WAL state. For example:
 
-   ```powershell
-   npm run dev
-   ```
+```powershell
+docker compose --env-file deploy\.env.production exec -T backend python -c "import sqlite3; src=sqlite3.connect('/violet/data/violet_orchestrator.db'); dst=sqlite3.connect('/tmp/vio-backup.db'); src.backup(dst); dst.close(); src.close()"
+docker compose --env-file deploy\.env.production cp backend:/tmp/vio-backup.db .\vio-backup.db
+```
 
-4. Run frontend tests and production build:
+Verify a copy of the backup in a disposable location with `PRAGMA integrity_check` before relying on it. Back up `/violet/workspace` separately with a volume-aware snapshot/archive that preserves permissions and symlinks. Store protected off-host copies and periodically test restoring both database and workspace into separate volumes. A real restore is an outage procedure: stop services, preserve the current data, restore the verified backup, start the stack, and verify health and expected records before reopening ingress. Do not use `docker compose down -v` during routine operations. See the deployment guide for detailed commands and rollback considerations.
 
-   ```powershell
-   npm test
-   npm run build
-   ```
+Historical integrity of the checkout's runtime database and log data is **UNKNOWN** because there was no pre-incident baseline. No conclusion about that historical state is implied by current test isolation results.
 
-## API Endpoints (Phases 1–5)
+## Operational limitations and responsibilities
 
-- `GET /health` — Service health check and registry counts
-- `GET /api/v1/health` — Versioned service health check
-- `GET /api/v1/system` — Real host OS/CPU/RAM/GPU telemetry, live slot status, and security policy
-- `GET /api/v1/agents` — List registered specialized agents (supports `?capability=...`)
-- `GET /api/v1/agents/status` — Real-time execution state and counters for all 9 registered agents
-- `GET /api/v1/agents/{agent_id}` — Retrieve a single agent definition
-- `PUT /api/v1/agents/{agent_id}/model` — Assign a model profile to an agent at runtime without restart
-- `GET /api/v1/command/projects` / `POST /api/v1/command/projects` — List and create persistent Command Space projects
-- `GET /api/v1/command/conversations` / `POST /api/v1/command/conversations` — List and create project conversations
-- `GET /api/v1/command/conversations/{conversation_id}` — Fetch full conversation messages, project metadata, and linked tasks
-- `POST /api/v1/command/conversations/{conversation_id}/messages` — Send instructions to Chief AI Coordinator or direct messages to an agent
-- `GET /api/v1/models` — List configured model profiles with real provider/Ollama availability
-- `GET /api/v1/models/providers` — List registered providers and credential readiness booleans
-- `GET /api/v1/models/providers/health` — Live health checks across all registered providers
-- `GET /api/v1/models/discover` — Live model discovery across discovery-capable providers
-- `GET /api/v1/models/ollama/status` — Live read-only connectivity and installed model check for Ollama (`http://127.0.0.1:11434`)
-- `POST /api/v1/models/route` — Intelligent model routing based on complexity, capabilities, cost, and GPU VRAM
-- `POST /api/v1/models/generate` — Unified non-streaming inference across local and cloud providers
-- `POST /api/v1/models/stream` — Unified SSE streaming inference across local and cloud providers
-- `GET /api/v1/models/usage` — Real in-memory per-provider/model request and token usage counters
-- `GET /api/v1/orchestrator/status` — 5-slot scheduler status, queue counts, and active worktree count
-- `POST /api/v1/orchestrator/tasks` / `GET /api/v1/orchestrator/tasks` / `GET /api/v1/orchestrator/tasks/{task_id}` — Submit and inspect agent tasks
-- `POST /api/v1/orchestrator/tasks/{task_id}/cancel` / `POST /api/v1/orchestrator/tasks/{task_id}/pause` / `.../resume` / `.../reassign` / `.../approve` — Control task execution and approvals
-- `GET /api/v1/orchestrator/tasks/{task_id}/logs` / `GET /api/v1/orchestrator/logs` — Inspect agent execution logs
-- `POST /api/v1/orchestrator/messages` / `GET /api/v1/orchestrator/messages` — Send and inspect agent-to-agent messages
-- `GET /api/v1/orchestrator/context/{context_id}` / `PUT /api/v1/orchestrator/context/{context_id}` — Inspect and update shared task context
-- `GET /api/v1/orchestrator/worktrees` — List active isolated Git worktrees and path locks
-- `GET /api/v1/orchestrator/stream` — Real-time SSE stream of orchestrator and agent status events
-- `GET /api/v1/tools` / `GET /api/v1/tools/{tool_id}` — List registered tools (filterable by `?agent_id=...` or `?category=...`)
-- `POST /api/v1/tools/{tool_id}/execute` — Execute a tool with permission checks, approval gates, timeout, and audit logging
-- `GET /api/v1/tools/audit/logs` — Query secret-redacted tool audit logs
-- `GET /api/v1/mcp/servers` / `POST /api/v1/mcp/servers/{server_id}/discover` — Inspect MCP servers and bridge their tools into `ToolRegistry`
-- `GET /api/v1/github/auth/status` / `GET /api/v1/github/repos` — GitHub authentication check and repository discovery
-- `GET /api/v1/github/repos/{owner}/{repo}/analyze` / `.../contents` — Repository analysis and file/directory browsing
-- `GET /api/v1/github/git/branches` / `POST /api/v1/github/git/branches` / `GET /api/v1/github/git/diff` — Local/worktree branches and diff inspection
-- `POST /api/v1/github/git/commit/propose` / `POST /api/v1/github/git/commit` / `POST /api/v1/github/git/push` — Conventional commit proposal and approval-gated commit/push
-- `GET /api/v1/github/repos/{owner}/{repo}/pulls` / `.../{pull_number}` / `POST .../pulls` / `.../reviews` / `.../merge` — PR status, reviews, and approval-gated write flows
-- `GET /api/v1/github/repos/{owner}/{repo}/issues` / `POST /api/v1/github/repos/{owner}/{repo}/issues` — GitHub issue listing and approval-gated creation
+- VIO is a single-operator application using a shared operator token, not per-user role-based access control. Protect the host, token, provider credentials, GitHub token, and backups.
+- Browser sessions are in-memory and expire on process restart. SQLite and workspace state persist on the volume; one backend process is required.
+- The operator manages TLS termination, firewall and egress policy, provider credentials, log rotation/retention, off-host backups, restore drills, and release/rollback decisions.
+- Container base images use version tags, not immutable digests; the OS Git package is not snapshot-pinned. Reproducible image inputs can change over time.
+- SQLite on shared network filesystems and multi-host deployments are not certified. Repository Git worktrees require the repository to be available inside the persistent workspace; the application image itself is not a Git checkout.
+- Local production readiness and synthetic CI deployment checks do not establish availability, scaling, disaster recovery, or security of any public deployment.
+
+## Release verification
+
+The Phase 12F hosted workflow passed all six jobs on commit `3e6259f73e94a1094dab68ee900140646aaf4a41` (run [48848135386](https://github.com/Avenash005/vio/actions/runs/48848135386)). Phase 12G local verification and the release recommendation are recorded in [the release-readiness report](docs/engineering/PHASE12G_RELEASE_READINESS.md). No tag or GitHub release has been created.

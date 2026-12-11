@@ -60,6 +60,11 @@ class PermissionEnforcer:
         pending_approval: list[str] = []
 
         for action in requested_actions:
+            if action.startswith("confirm_uncertain_tool:"):
+                if action not in approved:
+                    pending_approval.append(action)
+                continue
+
             if (
                 not self._policy.github_write_enabled
                 and action in _ALWAYS_BLOCKED_WHEN_GITHUB_DISABLED
@@ -68,15 +73,25 @@ class PermissionEnforcer:
                     f"Action '{action}' is blocked because github_write_enabled is False"
                 )
 
+            if action not in agent_perms:
+                if action not in approval_gates:
+                    raise PermissionDeniedError(
+                        f"Agent '{agent.id}' lacks required permission '{action}'"
+                    )
+                # Global security gates (e.g., delete_files) only apply to agents that already hold
+                # a write/mutating capability unless the action is explicitly in agent.approval_required_for.
+                if action not in set(agent.approval_required_for) and not any(
+                    p.startswith(("workspace:write", "git:branch", "git:commit", "git:push", "github:", "docs:write", "tests:run"))
+                    for p in agent_perms
+                ):
+                    raise PermissionDeniedError(
+                        f"Agent '{agent.id}' lacks required permission '{action}'"
+                    )
+
             if action in approval_gates:
                 if action not in approved:
                     pending_approval.append(action)
                 continue
-
-            if action not in agent_perms:
-                raise PermissionDeniedError(
-                    f"Agent '{agent.id}' lacks required permission '{action}'"
-                )
 
         if pending_approval:
             return PermissionCheckResult(

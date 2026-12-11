@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import time
 from typing import Literal
 
 import psutil
@@ -132,6 +134,27 @@ def probe_nvidia_gpu(timeout_seconds: float = 2.0) -> GpuStatus:
         probe_method="nvidia-smi",
         devices=devices,
     )
+
+
+_GPU_CACHE_TTL_SECONDS = 2.0
+_gpu_cache_ts: float = 0.0
+_gpu_cache_val: GpuStatus | None = None
+
+
+async def probe_nvidia_gpu_async(
+    timeout_seconds: float = 2.0,
+    *,
+    use_cache: bool = True,
+) -> GpuStatus:
+    """Non-blocking async GPU probe with short TTL cache so routing never blocks the event loop."""
+    global _gpu_cache_ts, _gpu_cache_val
+    now = time.monotonic()
+    if use_cache and _gpu_cache_val is not None and (now - _gpu_cache_ts) < _GPU_CACHE_TTL_SECONDS:
+        return _gpu_cache_val
+    status = await asyncio.to_thread(probe_nvidia_gpu, timeout_seconds)
+    _gpu_cache_ts = time.monotonic()
+    _gpu_cache_val = status
+    return status
 
 
 def collect_system_info() -> SystemInfo:

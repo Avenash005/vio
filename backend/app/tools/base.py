@@ -15,7 +15,7 @@ class BaseTool(ABC):
 
     id: str
     name: str
-    category: Literal["filesystem", "terminal", "browser", "git", "github", "mcp"]
+    category: Literal["filesystem", "terminal", "browser", "git", "github", "mcp", "qa"]
     description: str
     input_model: type[BaseModel]
     output_model: type[BaseModel]

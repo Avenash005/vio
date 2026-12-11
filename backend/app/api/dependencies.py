@@ -16,6 +16,7 @@ from app.orchestrator.context import SharedContextStore
 from app.orchestrator.coordinator import ChiefCoordinator
 from app.orchestrator.logs import ExecutionLogStore
 from app.orchestrator.messaging import MessageBus
+from app.orchestrator.review_pipeline import CodeReviewPipeline
 from app.orchestrator.scheduler import TaskScheduler
 from app.orchestrator.worktrees import WorktreeManager
 from app.storage.store import CommandSpaceStore
@@ -99,3 +100,7 @@ def get_command_store(request: Request) -> CommandSpaceStore:
 
 def get_coordinator(request: Request) -> ChiefCoordinator:
     return request.app.state.coordinator
+
+
+def get_review_pipeline(request: Request) -> CodeReviewPipeline:
+    return request.app.state.review_pipeline

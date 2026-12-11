@@ -1,3 +1,3 @@
 # Violet Orchestrator Frontend
 
-Planned for **Phase 6 (Frontend Dashboard)** using React, TypeScript, Vite, and Tailwind CSS.
+Implemented React, TypeScript, Vite, and Tailwind CSS dashboard for Violet Orchestrator. See the repository [README](../README.md) for current capabilities, setup, security, and production deployment guidance.

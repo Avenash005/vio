@@ -392,9 +392,9 @@ async def test_gemini_interactions_multiturn_auth_and_http_errors() -> None:
     )
     assert mt_resp.content == "Follow-up reply"
     assert seen_payloads[0]["input"] == [
-        {"role": "user", "content": "Hi"},
-        {"role": "model", "content": "Hello"},
-        {"role": "user", "content": "Status?"},
+        {"type": "text", "text": "Hi"},
+        {"type": "model_output", "content": [{"type": "text", "text": "Hello"}]},
+        {"type": "text", "text": "Status?"},
     ]
     assert seen_payloads[0]["system_instruction"] == "Be precise."
 

@@ -6,6 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppRoutes, createAppQueryClient } from "../App";
 import { ConfirmModal } from "../components/ui/ConfirmModal";
 import { useAppStore } from "../stores/appStore";
+// Load the heavy lazy route before Vitest starts its fixed per-test timeout.
+import "../pages/OverviewPage";
 
 function installMockBackendFetch() {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

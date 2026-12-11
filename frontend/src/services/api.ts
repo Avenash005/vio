@@ -22,6 +22,7 @@ import type {
   ModelListResponse,
   ModelUsageResponse,
   OllamaConnectivityStatus,
+  OllamaRunningStatus,
   OrchestratorStatusResponse,
   ProjectRecord,
   ProviderHealthListResponse,
@@ -71,12 +72,18 @@ function extractErrorDetail(payload: unknown, fallback: string): string {
 
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
+  const method = (init?.method ?? "GET").toUpperCase();
+  const csrf = useAppStore.getState().csrfToken;
+  if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrf) {
+    headers.set("X-Violet-CSRF", csrf);
+  }
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   const response = await fetch(resolveUrl(path), {
     ...init,
     headers,
+    credentials: "same-origin",
   });
   const text = await response.text();
   let parsed: unknown = null;
@@ -88,6 +95,9 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
     }
   }
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
+      useAppStore.getState().clearAuth();
+    }
     throw new ApiError(
       response.status,
       extractErrorDetail(parsed, `HTTP ${response.status} ${response.statusText}`)
@@ -97,18 +107,30 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
 }
 
 export const violetApi = {
+  getAuthStatus: () => apiRequest<{ auth_required: boolean; authenticated: boolean; csrf_token: string | null }>("/api/v1/auth/status"),
+  login: (token: string) => apiRequest<{ authenticated: boolean; csrf_token: string; expires_in: number }>("/api/v1/auth/login", {
+    method: "POST", body: JSON.stringify({ token }),
+  }),
+  logout: () => apiRequest<{ authenticated: false }>("/api/v1/auth/logout", { method: "POST" }),
   getHealth: () => apiRequest<HealthResponse>("/api/v1/health"),
   getSystem: () => apiRequest<SystemSummaryResponse>("/api/v1/system"),
 
   // Agents
   listAgents: () => apiRequest<AgentListResponse>("/api/v1/agents"),
   getAgentsStatus: () => apiRequest<AgentStatusListResponse>("/api/v1/agents/status"),
-  assignAgentModel: (agentId: string, modelProfileId: string | null) =>
+  assignAgentModel: (
+    agentId: string,
+    modelProfileId: string | null,
+    allowModelFallback = true
+  ) =>
     apiRequest<AgentRuntimeStatus>(
       `/api/v1/agents/${encodeURIComponent(agentId)}/model`,
       {
         method: "PUT",
-        body: JSON.stringify({ model_profile_id: modelProfileId }),
+        body: JSON.stringify({
+          model_profile_id: modelProfileId,
+          allow_model_fallback: allowModelFallback,
+        }),
       }
     ),
 
@@ -217,6 +239,31 @@ export const violetApi = {
     apiRequest<ProviderHealthListResponse>("/api/v1/models/providers/health"),
   discoverModels: () => apiRequest<ModelDiscoveryResponse>("/api/v1/models/discover"),
   getOllamaStatus: () => apiRequest<OllamaConnectivityStatus>("/api/v1/models/ollama/status"),
+  getOllamaRunning: () => apiRequest<OllamaRunningStatus>("/api/v1/models/ollama/running"),
+  loadOllamaModel: (model: string, keepAlive = "5m") =>
+    apiRequest<{ status: string; model: string }>("/api/v1/models/ollama/load", {
+      method: "POST",
+      body: JSON.stringify({ model, keep_alive: keepAlive }),
+    }),
+  unloadOllamaModel: (model: string) =>
+    apiRequest<{ status: string; model: string }>("/api/v1/models/ollama/unload", {
+      method: "POST",
+      body: JSON.stringify({ model, keep_alive: 0 }),
+    }),
+  listQaResults: (taskId?: string) => {
+    const qs = taskId ? `?task_id=${encodeURIComponent(taskId)}` : "";
+    return apiRequest<{ count: number; results: Record<string, unknown>[] }>(
+      `/api/v1/orchestrator/qa/results${qs}`
+    );
+  },
+  listApprovals: () =>
+    apiRequest<{ count: number; approvals: Record<string, unknown>[] }>(
+      "/api/v1/orchestrator/approvals"
+    ),
+  listGitHubPublications: () =>
+    apiRequest<{ count: number; publications: Record<string, unknown>[] }>(
+      "/api/v1/github/publications"
+    ),
   routeModel: (payload: RoutingRequest) =>
     apiRequest<RoutingDecision>("/api/v1/models/route", {
       method: "POST",

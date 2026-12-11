@@ -14,7 +14,9 @@ class ProviderError(Exception):
         status_code: int | None = None,
         retryable: bool = False,
     ) -> None:
-        super().__init__(message)
+        from app.tools.audit import _redact_string
+
+        super().__init__(_redact_string(message))
         self.provider_id = provider_id
         self.status_code = status_code
         self.retryable = retryable
@@ -53,6 +55,24 @@ class ProviderResponseError(ProviderError):
 
     def __init__(self, message: str, *, provider_id: str, status_code: int | None = None) -> None:
         super().__init__(message, provider_id=provider_id, status_code=status_code, retryable=False)
+
+
+class CircuitOpenError(ProviderUnavailableError):
+    """Raised when a provider or model circuit breaker rejects a call while OPEN or probing."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_id: str,
+        model_id: str | None = None,
+        circuit_state: str = "open",
+        cooldown_remaining_seconds: float = 0.0,
+    ) -> None:
+        super().__init__(message, provider_id=provider_id, status_code=503)
+        self.model_id = model_id
+        self.circuit_state = circuit_state
+        self.cooldown_remaining_seconds = cooldown_remaining_seconds
 
 
 class NoEligibleModelError(Exception):

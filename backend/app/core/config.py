@@ -6,6 +6,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr, field_validator
@@ -50,7 +51,10 @@ class OllamaSettingsConfig(BaseModel):
     """Ollama client defaults from YAML config."""
 
     base_url: str = "http://127.0.0.1:11434"
-    timeout_seconds: float = Field(default=5.0, gt=0.1, le=120.0)
+    timeout_seconds: float = Field(default=90.0, gt=0.1, le=600.0)
+    health_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
+    keep_alive: str = "5m"
+    default_num_ctx: int = Field(default=8192, ge=512, le=131072)
     require_approval_for_pull: bool = True
 
 
@@ -58,7 +62,20 @@ class SecurityPolicyConfig(BaseModel):
     """Baseline permission and approval boundary settings."""
 
     github_write_enabled: bool = False
+    require_api_auth: bool = False
     require_approval_for: list[str] = Field(default_factory=list)
+
+
+class ModelResilienceConfig(BaseModel):
+    """Configurable circuit-breaker, health caching, and bounded retry settings."""
+
+    circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
+    circuit_rate_limit_threshold: int = Field(default=2, ge=1, le=20)
+    circuit_cooldown_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
+    health_cache_ttl_seconds: float = Field(default=15.0, ge=0.0, le=600.0)
+    health_monitor_interval_seconds: float = Field(default=30.0, ge=0.0, le=600.0)
+    gateway_retry_budget: int = Field(default=3, ge=0, le=20)
+    max_attempts_per_request: int = Field(default=4, ge=1, le=20)
 
 
 class YamlAppConfig(BaseModel):
@@ -69,6 +86,7 @@ class YamlAppConfig(BaseModel):
     hardware: HardwareProfileConfig = Field(default_factory=HardwareProfileConfig)
     ollama: OllamaSettingsConfig = Field(default_factory=OllamaSettingsConfig)
     security: SecurityPolicyConfig = Field(default_factory=SecurityPolicyConfig)
+    resilience: ModelResilienceConfig = Field(default_factory=ModelResilienceConfig)
 
 
 class EnvSettings(BaseSettings):
@@ -79,7 +97,7 @@ class EnvSettings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", str(_default_project_root() / ".env")),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -96,7 +114,10 @@ class EnvSettings(BaseSettings):
     violet_db_path: Path | None = None
     violet_max_concurrent_slots: int | None = Field(default=None, ge=1, le=32)
     violet_ollama_base_url: str | None = None
-    violet_ollama_timeout_seconds: float | None = Field(default=None, gt=0.1, le=120.0)
+    violet_ollama_timeout_seconds: float | None = Field(default=None, gt=0.1, le=600.0)
+    violet_api_token: SecretStr | None = None
+    violet_require_api_auth: bool | None = None
+    violet_public_origin: str | None = None
 
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
@@ -130,7 +151,11 @@ class AppSettings(BaseModel):
     hardware: HardwareProfileConfig
     ollama: OllamaSettingsConfig
     security: SecurityPolicyConfig
+    resilience: ModelResilienceConfig = Field(default_factory=ModelResilienceConfig)
     configured_secrets: dict[str, bool]
+    api_auth_enabled: bool = False
+    api_auth_required: bool = False
+    public_origin: str | None = None
 
     @property
     def agents_config_path(self) -> Path:
@@ -183,6 +208,7 @@ class CredentialResolver:
                 "GEMINI_API_KEY": self._env_settings.gemini_api_key,
                 "OPENROUTER_API_KEY": self._env_settings.openrouter_api_key,
                 "GITHUB_TOKEN": self._env_settings.github_token,
+                "VIOLET_API_TOKEN": self._env_settings.violet_api_token,
             }
             secret = attr_map.get(env_var_name)
             if secret is not None:
@@ -213,9 +239,9 @@ def build_app_settings(
     workspace_dir = _resolve_dir(env.violet_workspace_dir, "workspace", root)
     log_dir = _resolve_dir(env.violet_log_dir, "logs", root)
     db_path = (
-        env.violet_db_path.resolve()
+        (env.violet_db_path.resolve() if env.violet_db_path.is_absolute() else (root / env.violet_db_path).resolve())
         if env.violet_db_path is not None
-        else (workspace_dir / "violet_orchestrator.db").resolve()
+        else (workspace_dir.parent / "data" / "violet_orchestrator.db").resolve()
     )
 
     settings_path = config_dir / "settings.yaml"
@@ -251,6 +277,46 @@ def build_app_settings(
         )
     }
 
+    security_cfg = yaml_cfg.security.model_copy()
+    if env.violet_require_api_auth is not None:
+        security_cfg.require_api_auth = env.violet_require_api_auth
+
+    non_loopback_host = env.violet_host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}
+    token_defined = (env.violet_api_token is not None) or ("VIOLET_API_TOKEN" in os.environ)
+    api_auth_enabled = _has_secret_env("VIOLET_API_TOKEN", env)
+    api_auth_required = bool(
+        security_cfg.require_api_auth
+        or non_loopback_host
+        or platform_cfg.environment.strip().lower() == "production"
+        or token_defined
+    )
+    public_origin = env.violet_public_origin.rstrip("/") if env.violet_public_origin else None
+    if public_origin:
+        parsed_origin = urlsplit(public_origin)
+        if (
+            parsed_origin.scheme not in {"http", "https"}
+            or not parsed_origin.hostname
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            raise ValueError("Security configuration error: VIOLET_PUBLIC_ORIGIN must be a valid origin without credentials, path, query, or fragment.")
+    if (
+        non_loopback_host
+        or platform_cfg.environment.strip().lower() == "production"
+        or security_cfg.require_api_auth
+    ) and not api_auth_enabled:
+        raise ValueError(
+            "Security configuration error: VIOLET_API_TOKEN must be configured and non-empty "
+            "when binding non-loopback hosts, running in production, or require_api_auth is enabled."
+        )
+    if (non_loopback_host or platform_cfg.environment.strip().lower() == "production") and (
+        not public_origin or not public_origin.startswith("https://")
+    ):
+        raise ValueError("Security configuration error: VIOLET_PUBLIC_ORIGIN must be an HTTPS origin for production or non-loopback deployments.")
+
     return AppSettings(
         project_root=root,
         config_dir=config_dir,
@@ -264,8 +330,12 @@ def build_app_settings(
         orchestrator=orchestrator_cfg,
         hardware=yaml_cfg.hardware,
         ollama=ollama_cfg,
-        security=yaml_cfg.security,
+        security=security_cfg,
+        resilience=yaml_cfg.resilience,
         configured_secrets=configured_secrets,
+        api_auth_enabled=api_auth_enabled,
+        api_auth_required=api_auth_required,
+        public_origin=public_origin,
     )
 
 

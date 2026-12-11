@@ -1,3 +1,5 @@
+# HTTP MCP destinations are restricted to publicly routable addresses. Use the
+# in_memory or stdio transports for local MCP processes; local HTTP is denied.
 servers:
   - id: "violet_builtin"
     name: "Violet Built-in MCP Server"

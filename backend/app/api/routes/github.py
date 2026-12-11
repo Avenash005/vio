@@ -6,7 +6,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.api.dependencies import get_github_engine
+from app.api.dependencies import get_command_store, get_github_engine
+from app.storage.store import CommandSpaceStore
 from app.github.engine import GitHubEngineeringEngine
 from app.github.errors import (
     GitApprovalRequiredError,
@@ -48,18 +49,24 @@ router = APIRouter(prefix="/github", tags=["github"])
 
 
 def _map_github_error(exc: Exception) -> HTTPException:
+    from app.tools.audit import _redact_string
+
+    safe_detail = _redact_string(str(exc))
     if isinstance(exc, (GitHubWriteDisabledError, ProtectedBranchError)):
-        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=safe_detail)
     if isinstance(exc, GitApprovalRequiredError):
         return HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"message": str(exc), "action": exc.action},
+            detail={"message": safe_detail, "action": exc.action},
         )
     if isinstance(exc, GitHubAuthError):
-        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=safe_detail)
     if isinstance(exc, (GitHubApiError, GitHubEngineError)):
-        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safe_detail)
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Internal GitHub engine error",
+    )
 
 
 @router.get("/auth/status", response_model=GitHubAuthStatus, summary="Check GitHub auth status")
@@ -375,3 +382,16 @@ async def create_issue(
         return await engine.create_issue(owner, repo, request)
     except Exception as exc:
         raise _map_github_error(exc) from exc
+
+
+@router.get("/publications", summary="List persisted GitHub commit, push, and PR publication records")
+async def list_github_publications(
+    project_id: str | None = Query(default=None),
+    task_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    command_store: CommandSpaceStore = Depends(get_command_store),
+) -> dict[str, Any]:
+    records = await command_store.list_github_publications(
+        project_id=project_id, task_id=task_id, limit=limit
+    )
+    return {"count": len(records), "publications": records}

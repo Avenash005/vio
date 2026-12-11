@@ -46,6 +46,11 @@ class TaskCreateRequest(BaseModel):
     parent_task_id: str | None = None
     project_repo_root: str | None = None
     post_completion_state: Literal["COMPLETED", "REVIEW", "TESTING"] = "COMPLETED"
+    idempotency_key: str | None = None
+    deadline_utc: str | None = None
+    expected_outputs: list[str] = Field(default_factory=list)
+    expected_content: dict[str, str] = Field(default_factory=dict)
+    allow_duplicate: bool = False
 
 
 class TaskApprovalRequest(BaseModel):
@@ -54,6 +59,8 @@ class TaskApprovalRequest(BaseModel):
     approved_by: str = Field(default="user", min_length=1)
     approve: bool = True
     reason: str | None = None
+    reconcile_status: Literal["retry", "mark_completed", "abort"] | None = None
+    reconcile_output: dict[str, Any] | None = None
 
 
 class TaskReassignRequest(BaseModel):
@@ -105,7 +112,19 @@ class TaskRecord(BaseModel):
     project_repo_root: str | None = None
     qa_passed: bool | None = None
     qa_report: dict[str, Any] | None = None
+    review_status: Literal["PASS", "PASS_WITH_WARNINGS", "NEEDS_CHANGES", "BLOCKED"] | None = None
+    review_report: dict[str, Any] | None = None
     post_completion_state: Literal["COMPLETED", "REVIEW", "TESTING"] = "COMPLETED"
+    idempotency_key: str | None = None
+    task_fingerprint: str | None = None
+    deadline_utc: str | None = None
+    expected_outputs: list[str] = Field(default_factory=list)
+    expected_content: dict[str, str] = Field(default_factory=dict)
+    failure_category: str | None = None
+    queue_wait_ms: float | None = None
+    execution_duration_ms: float | None = None
+    qa_duration_ms: float | None = None
+    acceptance_verified: bool | None = None
 
     state: TaskState = TaskState.ASSIGNED
     assigned_model_id: str | None = None
@@ -183,23 +202,38 @@ class AgentMessageCreateRequest(BaseModel):
     from_agent_id: str = Field(min_length=1)
     to_agent_id: str = Field(min_length=1)
     task_id: str | None = None
+    context_id: str | None = None
+    idempotency_key: str | None = None
     message_type: Literal["handoff", "question", "review", "status", "alert"] = "status"
     content: str = Field(min_length=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class AgentMessageAckRequest(BaseModel):
+    """Payload to acknowledge receipt/processing of a direct or broadcast message."""
+
+    agent_id: str | None = Field(default=None, min_length=1)
+
+
 class AgentMessage(BaseModel):
-    """Stored inter-agent message."""
+    """Stored inter-agent message with delivery, read, and acknowledgement state."""
 
     id: str
     from_agent_id: str
     to_agent_id: str
     task_id: str | None = None
+    context_id: str | None = None
+    idempotency_key: str | None = None
     message_type: Literal["handoff", "question", "review", "status", "alert"]
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+    delivery_status: Literal["pending", "delivered", "read", "acknowledged"] = "delivered"
     read: bool = False
+    read_by: list[str] = Field(default_factory=list)
+    acked_by: list[str] = Field(default_factory=list)
+    acknowledged: bool = False
     created_at_utc: str
+    acked_at_utc: str | None = None
 
 
 class AgentMessageListResponse(BaseModel):

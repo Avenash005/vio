@@ -147,7 +147,9 @@ async def test_all_nine_agents_execute_via_model_gateway_and_router(
 ) -> None:
     scheduler, ctx, bus, logs = _build_scheduler_stack(project_root, tmp_path)
     agent_ids = [
+        "chief_coordinator",
         "chief_architect",
+        "planner",
         "frontend_engineer",
         "backend_engineer",
         "database_engineer",
@@ -155,7 +157,9 @@ async def test_all_nine_agents_execute_via_model_gateway_and_router(
         "qa_engineer",
         "security_reviewer",
         "code_reviewer",
+        "devops_engineer",
         "git_manager",
+        "research_agent",
     ]
 
     await bus.send(
@@ -185,9 +189,9 @@ async def test_all_nine_agents_execute_via_model_gateway_and_router(
         assert t.assigned_model_id is not None
 
     snap = await ctx.snapshot("all-9")
-    assert len(snap.artifacts) == 9
+    assert len(snap.artifacts) == 13
     agent_status_resp = await scheduler.get_agent_statuses()
-    assert agent_status_resp.count == 9
+    assert agent_status_resp.count == 13
     assert all(a.tasks_completed == 1 for a in agent_status_resp.agents)
     assert len(await logs.list_logs()) >= 18
 

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import random
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 from urllib.parse import urlparse
@@ -31,6 +34,10 @@ from app.models.schemas import (
 )
 
 T = TypeVar("T")
+
+GATEWAY_RETRY_BUDGET: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "violet_gateway_retry_budget", default=None
+)
 
 
 def is_loopback_url(url: str) -> bool:
@@ -63,6 +70,7 @@ class BaseModelProvider(ABC):
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self._transport = transport
+        self._pooled_clients: dict[float, httpx.AsyncClient] = {}
 
     @property
     def provider_id(self) -> str:
@@ -78,6 +86,27 @@ class BaseModelProvider(ABC):
         if self._transport is not None:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
+
+    @asynccontextmanager
+    async def _acquire_client(self, timeout_seconds: float | None = None) -> AsyncIterator[httpx.AsyncClient]:
+        """Reuse pooled AsyncClient for live network calls; use ephemeral client for injected mock transports."""
+        if self._transport is not None:
+            async with self._build_client(timeout_seconds) as client:
+                yield client
+            return
+        timeout = float(timeout_seconds if timeout_seconds is not None else self.default_timeout_seconds)
+        client = self._pooled_clients.get(timeout)
+        if client is None or client.is_closed:
+            client = self._build_client(timeout)
+            self._pooled_clients[timeout] = client
+        yield client
+
+    async def aclose(self) -> None:
+        """Close all pooled HTTP clients owned by this provider."""
+        for client in list(self._pooled_clients.values()):
+            if not client.is_closed:
+                await client.aclose()
+        self._pooled_clients.clear()
 
     def _require_api_key(self) -> str:
         """Resolve provider API key at call time without caching plaintext on config."""
@@ -100,10 +129,12 @@ class BaseModelProvider(ABC):
 
     @staticmethod
     def _sanitize_text(text: str, secret: str | None = None) -> str:
+        from app.tools.audit import _redact_string
+
         sanitized = text
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
-        return sanitized
+        return _redact_string(sanitized)
 
     def _raise_for_status(self, response: httpx.Response, secret: str | None = None) -> None:
         status = response.status_code
@@ -128,7 +159,13 @@ class BaseModelProvider(ABC):
         secret: str | None = None,
     ) -> T:
         """Run an async provider operation with exponential backoff on transient failures."""
-        attempts = 1 + max(0, self.max_retries)
+        budget_override = GATEWAY_RETRY_BUDGET.get()
+        effective_retries = (
+            max(0, min(self.max_retries, budget_override))
+            if budget_override is not None
+            else max(0, self.max_retries)
+        )
+        attempts = 1 + effective_retries
         last_error: ProviderError | None = None
 
         for attempt in range(attempts):
@@ -154,7 +191,8 @@ class BaseModelProvider(ABC):
                     raise last_error from exc
 
             if self.retry_base_delay > 0:
-                await asyncio.sleep(self.retry_base_delay * (2**attempt))
+                delay = self.retry_base_delay * (2**attempt) * random.uniform(0.85, 1.15)
+                await asyncio.sleep(delay)
 
         assert last_error is not None
         raise last_error

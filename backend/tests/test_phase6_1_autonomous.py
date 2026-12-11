@@ -431,6 +431,7 @@ async def test_persistent_project_workspace_isolation_and_permissions(
         violet_log_dir=tmp_path / "logs",
     )
     settings = build_app_settings(project_root=project_root, env_settings=env)
+    settings.project_root = repo_a
     agents = AgentRegistry.from_yaml(settings.agents_config_path)
     creds = CredentialResolver(env)
     reg = build_default_tool_registry(settings, creds)
@@ -903,7 +904,19 @@ def test_end_to_end_todo_app_autonomous_workflow(project_root: Path, tmp_path: P
             inp = body["input"]
             # Detect whether this is remediation fix or initial build
             inp_str = json.dumps(inp)
-            tool_count = sum(1 for item in inp if isinstance(item, dict) and item.get("role") == "user" and isinstance(item.get("content"), list)) if isinstance(inp, list) else 0
+            tool_count = (
+                sum(
+                    1
+                    for item in inp
+                    if isinstance(item, dict)
+                    and (
+                        item.get("type") == "function_result"
+                        or (item.get("role") == "user" and isinstance(item.get("content"), list))
+                    )
+                )
+                if isinstance(inp, list)
+                else 0
+            )
             if "Fix QA failure" in inp_str:
                 if tool_count == 0:
                     return httpx.Response(

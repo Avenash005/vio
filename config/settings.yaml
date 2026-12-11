@@ -1,8 +1,8 @@
 platform:
   name: "Violet Orchestrator"
   organization: "Violet Star"
-  version: "0.6.0"
-  phase: 6
+  version: "0.7.0"
+  phase: 12
   environment: "development"
 
 orchestrator:
@@ -20,7 +20,10 @@ hardware:
 
 ollama:
   base_url: "http://127.0.0.1:11434"
-  timeout_seconds: 5.0
+  timeout_seconds: 90.0
+  health_timeout_seconds: 5.0
+  keep_alive: "5m"
+  default_num_ctx: 8192
   require_approval_for_pull: true
 
 security:

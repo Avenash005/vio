@@ -58,12 +58,18 @@ class GitHubEngineeringEngine:
         git_engine: GitEngine,
         worktree_manager: WorktreeManager,
         audit_store: ToolAuditLogStore,
+        *,
+        command_store: Any | None = None,
     ) -> None:
         self._settings = settings
         self._api = api_client
         self._git = git_engine
         self._worktrees = worktree_manager
         self._audit = audit_store
+        self._command_store = command_store
+
+    def set_command_store(self, command_store: Any) -> None:
+        self._command_store = command_store
 
     async def _audit_op(
         self,
@@ -152,7 +158,11 @@ class GitHubEngineeringEngine:
         for wt in await self._worktrees.list_worktrees():
             if wt.task_id == task_id:
                 return Path(wt.path).resolve()
+        if "/" in task_id or "\\" in task_id or ".." in task_id:
+            raise GitHubEngineError(f"Invalid task_id '{task_id}'")
         candidate = (self._settings.workspace_dir / f"wt-{task_id}").resolve()
+        if not candidate.is_relative_to(self._settings.workspace_dir.resolve()):
+            raise GitHubEngineError(f"Task worktree path escapes workspace for '{task_id}'")
         if candidate.exists() and candidate.is_dir():
             return candidate
         raise GitHubEngineError(f"No isolated worktree found for task_id '{task_id}'")
@@ -245,7 +255,12 @@ class GitHubEngineeringEngine:
         agent_id: str = "chief_architect",
     ) -> GitHubRepoDiscoveryResponse:
         start = time.perf_counter()
-        path = f"/orgs/{org}/repos" if org else "/user/repos"
+        if org is not None:
+            cleaned_org = org.strip()
+            self._api.validate_owner_repo(cleaned_org, "repo")
+            path = f"/orgs/{cleaned_org}/repos"
+        else:
+            path = "/user/repos"
         data, _ = await self._api.request_json(
             "GET",
             path,
@@ -298,6 +313,8 @@ class GitHubEngineeringEngine:
         start = time.perf_counter()
         self._api.validate_owner_repo(owner, repo)
         clean_path = path.strip().strip("/")
+        if ".." in Path(clean_path).parts:
+            raise GitHubEngineError(f"Invalid repository path '{path}'")
         api_path = f"/repos/{owner}/{repo}/contents/{clean_path}" if clean_path else f"/repos/{owner}/{repo}/contents"
         params = {"ref": ref} if ref else None
         data, _ = await self._api.request_json("GET", api_path, params=params)
@@ -519,6 +536,18 @@ class GitHubEngineeringEngine:
         )
         repo_dir = await self._resolve_repo_dir(request.task_id, working_dir=request.working_dir)
         res = await self._git.commit_changes(repo_dir, request.message, files=request.files)
+        if self._command_store is not None:
+            try:
+                await self._command_store.upsert_github_publication(
+                    pub_id=f"ghpub-{request.task_id or 'local'}",
+                    task_id=request.task_id,
+                    project_id=None,
+                    branch=res.branch or "",
+                    commit_sha=res.commit_sha,
+                    status="committed",
+                )
+            except Exception:
+                pass
         await self._audit_op(
             tool_id="git.commit_changes",
             agent_id=request.agent_id,
@@ -589,6 +618,17 @@ class GitHubEngineeringEngine:
                 error=str(exc),
             )
             raise
+        if self._command_store is not None:
+            try:
+                await self._command_store.upsert_github_publication(
+                    pub_id=f"ghpub-{request.task_id or pushed}",
+                    task_id=request.task_id,
+                    project_id=None,
+                    branch=pushed,
+                    status="pushed",
+                )
+            except Exception:
+                pass
         await self._audit_op(
             tool_id="git.push_branch",
             agent_id=request.agent_id,
@@ -597,11 +637,13 @@ class GitHubEngineeringEngine:
             start=start,
             arguments={**args, "remote_url": remote_url},
         )
+        from app.tools.audit import _redact_string
+
         return GitPushResponse(
             pushed=True,
             remote=request.remote,
             branch_name=pushed,
-            remote_url=remote_url,
+            remote_url=_redact_string(remote_url) if remote_url else None,
         )
 
     # --- 7, 8, 9. Pull Requests & Issues ---
@@ -731,6 +773,22 @@ class GitHubEngineeringEngine:
             },
             require_auth=True,
         )
+        if self._command_store is not None:
+            try:
+                await self._command_store.upsert_github_publication(
+                    pub_id=f"ghpub-{request.task_id or safe_head}",
+                    task_id=request.task_id,
+                    project_id=None,
+                    owner=owner,
+                    repo=repo,
+                    branch=safe_head,
+                    base_branch=request.base,
+                    pr_number=created.get("number"),
+                    pr_url=created.get("html_url"),
+                    status="pr_created",
+                )
+            except Exception:
+                pass
         await self._audit_op(
             tool_id="github.create_pull_request",
             agent_id=request.agent_id,

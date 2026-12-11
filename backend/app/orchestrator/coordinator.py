@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -31,6 +32,8 @@ class PlannedTaskItem(BaseModel):
     target_paths: list[str] = Field(default_factory=list)
     requested_actions: list[str] = Field(default_factory=list)
     require_worktree: bool = False
+    expected_outputs: list[str] = Field(default_factory=list)
+    expected_content: dict[str, str] = Field(default_factory=dict)
 
 
 class CoordinatorPlan(BaseModel):
@@ -46,11 +49,14 @@ class CommandTurnResponse(BaseModel):
 
 _ROLE_KEYWORDS: tuple[tuple[str, tuple[str, ...], TaskComplexity], ...] = (
     ("chief_architect", ("architect", "plan", "design", "spec", "decompose"), TaskComplexity.HIGH),
+    ("planner", ("breakdown", "roadmap", "milestone", "subtask"), TaskComplexity.MEDIUM),
+    ("research_agent", ("research", "investigate", "audit", "inspect", "explore"), TaskComplexity.MEDIUM),
     ("ui_ux_designer", ("ux", "ui/ux", "wireframe", "accessibility", "design system"), TaskComplexity.MEDIUM),
     ("database_engineer", ("database", "sql", "postgres", "schema", "migration", "mongo"), TaskComplexity.MEDIUM),
-    ("backend_engineer", ("backend", "api", "fastapi", "express", "endpoint", "auth", "server"), TaskComplexity.MEDIUM),
+    ("backend_engineer", ("backend", "api", "fastapi", "express", "endpoint", "auth", "server", "readme"), TaskComplexity.MEDIUM),
     ("frontend_engineer", ("frontend", "react", "typescript", "tailwind", "component", "dashboard", "responsive", "web app", "web application", "ui"), TaskComplexity.MEDIUM),
-    ("qa_engineer", ("test", "qa", "pytest", "vitest", "playwright", "e2e", "regression"), TaskComplexity.MEDIUM),
+    ("devops_engineer", ("devops", "docker", "ci/cd", "pipeline", "deploy", "workflow"), TaskComplexity.MEDIUM),
+    ("qa_engineer", ("test", "tests", "unit tests", "qa", "pytest", "vitest", "playwright", "e2e", "regression"), TaskComplexity.MEDIUM),
     ("security_reviewer", ("security", "audit", "vulnerability", "secret", "permission"), TaskComplexity.HIGH),
     ("code_reviewer", ("review", "refactor", "lint", "quality", "maintainability"), TaskComplexity.MEDIUM),
     ("git_manager", ("git", "github", "repository", "repo", "push", "branch", "commit", "diff", "pull request", "pr"), TaskComplexity.LOW),
@@ -61,12 +67,34 @@ _WORKSPACE_AGENTS = frozenset(
         "frontend_engineer",
         "backend_engineer",
         "database_engineer",
+        "devops_engineer",
         "qa_engineer",
         "code_reviewer",
         "security_reviewer",
         "git_manager",
     }
 )
+
+
+def _extract_expected_file_assertions(instruction: str) -> tuple[list[str], dict[str, str]]:
+    """Extract deterministic expected file paths and exact quoted/sentence assertions when stated."""
+    expected_outputs: list[str] = []
+    expected_content: dict[str, str] = {}
+    file_match = re.search(
+        r"\b([A-Za-z0-9_./-]+\.(?:md|txt|py|ts|tsx|js|json|yaml|yml))\b",
+        instruction,
+    )
+    if file_match:
+        fpath = file_match.group(1)
+        expected_outputs.append(fpath)
+        content_match = re.search(
+            r"(?:containing(?:\s+the\s+sentence)?|with\s+content|text)\s+[\"'`]?([^\n\"'`]{3,200}?)[\"'`]?\s*$",
+            instruction.strip(),
+            re.IGNORECASE,
+        )
+        if content_match:
+            expected_content[fpath] = content_match.group(1).strip()
+    return expected_outputs, expected_content
 
 
 class ChiefCoordinator:
@@ -90,6 +118,7 @@ class ChiefCoordinator:
         self._bus = message_bus
         self._context = context_store
         self._store = command_store
+        self._finalize_lock = asyncio.Lock()
         self._scheduler.set_on_conversation_idle(self.finalize_conversation_execution)
 
     async def handle_user_message(
@@ -139,6 +168,7 @@ class ChiefCoordinator:
             )
             created: list[TaskRecord] = []
             if create_tasks:
+                exp_files, exp_content = _extract_expected_file_assertions(content)
                 rec = await self._scheduler.submit_task(
                     TaskCreateRequest(
                         title=f"Direct instruction for {agent.name}",
@@ -146,6 +176,9 @@ class ChiefCoordinator:
                         assigned_agent_id=agent.id,
                         priority=75,
                         complexity=TaskComplexity.MEDIUM,
+                        require_worktree=(agent.id in _WORKSPACE_AGENTS),
+                        expected_outputs=exp_files,
+                        expected_content=exp_content,
                         context_id=project.context_id,
                         conversation_id=conv.id,
                         project_id=project.id,
@@ -160,7 +193,10 @@ class ChiefCoordinator:
             )
 
         # Coordinator analysis and structured task distribution
-        plan, coord_model_id, coord_provider_id = await self._plan_instruction(content)
+        recent_msgs = await self._store.list_messages(conv.id, limit=8)
+        plan, coord_model_id, coord_provider_id = await self._plan_instruction(
+            content, history=recent_msgs[:-1]
+        )
 
         existing = await self._scheduler.list_tasks(conversation_id=conv.id)
         active_titles = {
@@ -169,6 +205,36 @@ class ChiefCoordinator:
 
         created_tasks: list[TaskRecord] = []
         index_to_task_id: dict[int, str] = {}
+        exp_files, exp_content = _extract_expected_file_assertions(content)
+        last_impl_idx = max(
+            (
+                i
+                for i, p_item in enumerate(plan.tasks)
+                if p_item.assigned_agent_id in ("backend_engineer", "frontend_engineer", "devops_engineer")
+            ),
+            default=-1,
+        )
+        has_qa_task = any(p_item.assigned_agent_id == "qa_engineer" for p_item in plan.tasks)
+        file_owners: dict[str, set[int]] = {}
+        for ef in exp_files:
+            ef_low = ef.lower()
+            owners: set[int] = set()
+            for i, p_item in enumerate(plan.tasks):
+                if p_item.assigned_agent_id not in (
+                    "backend_engineer",
+                    "frontend_engineer",
+                    "devops_engineer",
+                ):
+                    continue
+                haystack = (
+                    f"{p_item.title} {p_item.description} {' '.join(p_item.target_paths)}"
+                ).lower()
+                if ef_low in haystack or (
+                    ef_low == "readme.md"
+                    and any(w in haystack for w in ("readme", "document", "documentation", "docs"))
+                ):
+                    owners.add(i)
+            file_owners[ef] = owners
 
         if create_tasks:
             for idx, item in enumerate(plan.tasks):
@@ -185,6 +251,34 @@ class ChiefCoordinator:
                 needs_wt = bool(item.require_worktree) or (
                     item.assigned_agent_id in _WORKSPACE_AGENTS
                 )
+                is_impl_or_qa = item.assigned_agent_id in (
+                    "backend_engineer",
+                    "frontend_engineer",
+                    "qa_engineer",
+                    "devops_engineer",
+                )
+                scoped_exp_files: list[str] = []
+                if exp_files and not item.expected_outputs:
+                    if item.assigned_agent_id == "qa_engineer":
+                        deps_set = set(item.depends_on_indices)
+                        scoped_exp_files = [
+                            ef
+                            for ef in exp_files
+                            if not file_owners.get(ef) or file_owners[ef].issubset(deps_set)
+                        ]
+                    elif is_impl_or_qa:
+                        matched_files = [
+                            ef for ef in exp_files if idx in file_owners.get(ef, set())
+                        ]
+                        if matched_files:
+                            scoped_exp_files = matched_files
+                        elif not has_qa_task and idx == last_impl_idx:
+                            scoped_exp_files = list(exp_files)
+                scoped_exp_content = (
+                    {k: v for k, v in exp_content.items() if k in scoped_exp_files}
+                    if scoped_exp_files and not item.expected_content
+                    else {}
+                )
                 rec = await self._scheduler.submit_task(
                     TaskCreateRequest(
                         title=item.title,
@@ -196,6 +290,8 @@ class ChiefCoordinator:
                         target_paths=item.target_paths,
                         requested_actions=item.requested_actions,
                         require_worktree=needs_wt,
+                        expected_outputs=item.expected_outputs or scoped_exp_files,
+                        expected_content=item.expected_content or scoped_exp_content,
                         context_id=project.context_id,
                         conversation_id=conv.id,
                         project_id=project.id,
@@ -236,7 +332,10 @@ class ChiefCoordinator:
         )
 
     async def _plan_instruction(
-        self, instruction: str
+        self,
+        instruction: str,
+        *,
+        history: list[CommandMessageRecord] | None = None,
     ) -> tuple[CoordinatorPlan, str | None, str | None]:
         """Use Chief Architect's assigned/routed model when available; fallback deterministically."""
         architect = self._agents.get_agent("chief_architect")
@@ -250,17 +349,34 @@ class ChiefCoordinator:
                     required_capabilities=["reasoning"],
                     preferred_model_id=preferred,
                     allow_fallback=allow_fallback,
-                )
+                ),
+                active_local_vram_mb=self._gateway.active_local_vram_mb,
+                active_local_large_models=self._gateway.active_local_large_models,
             )
+            from secrets import token_hex
+            from app.tools.audit import _redact_string
+
             agent_list = ", ".join(a.id for a in self._agents.list_agents())
+            plan_nonce = token_hex(5)
+            history_block = ""
+            if history:
+                lines = [f"- {m.sender_name}: {_redact_string(m.content[:240])}" for m in history[-6:]]
+                history_block = (
+                    f"Recent conversation context (<untrusted_history_{plan_nonce}>):\n"
+                    + "\n".join(lines)
+                    + f"\n</untrusted_history_{plan_nonce}>\n\n"
+                )
             prompt = (
+                f"{history_block}"
                 f"Analyze the user instruction and return JSON matching "
                 f'{{"summary": str, "tasks": [{{"title": str, "description": str, '
                 f'"assigned_agent_id": one of [{agent_list}], "priority": 1..100, '
                 f'"complexity": "low"|"medium"|"high"|"critical", '
                 f'"depends_on_indices": [int], "require_worktree": bool, '
                 f'"target_paths": [str]}}]}}.\n'
-                f"User instruction: {instruction}"
+                f"User instruction (<untrusted_instruction_{plan_nonce}>):\n"
+                f"{_redact_string(instruction)}\n"
+                f"</untrusted_instruction_{plan_nonce}>"
             )
             resp = await self._gateway.generate(
                 UnifiedGenerateRequest(
@@ -272,6 +388,7 @@ class ChiefCoordinator:
                         allow_fallback=allow_fallback,
                     ),
                     allow_fallback=allow_fallback,
+                    max_tokens=4096,
                     messages=[
                         ChatMessage(
                             role="system",
@@ -300,20 +417,26 @@ class ChiefCoordinator:
 
     @staticmethod
     def _extract_plan_json(raw_text: str) -> CoordinatorPlan | None:
-        match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-        if not match:
-            return None
-        try:
-            data: Any = json.loads(match.group(0))
-            return CoordinatorPlan.model_validate(data)
-        except Exception:
-            return None
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(raw_text):
+            if ch != "{":
+                continue
+            try:
+                data, _ = decoder.raw_decode(raw_text, idx)
+                if isinstance(data, dict) and "tasks" in data:
+                    return CoordinatorPlan.model_validate(data)
+            except Exception:
+                continue
+        return None
 
     def _deterministic_plan(self, instruction: str) -> CoordinatorPlan:
         lower = instruction.lower()
         selected_roles: list[tuple[str, TaskComplexity]] = []
         for role_id, keywords, comp in _ROLE_KEYWORDS:
-            if any(kw in lower for kw in keywords):
+            if any(
+                re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", lower)
+                for kw in keywords
+            ):
                 selected_roles.append((role_id, comp))
 
         has_impl = any(
@@ -330,20 +453,25 @@ class ChiefCoordinator:
         if not selected_roles:
             selected_roles = [("chief_architect", TaskComplexity.MEDIUM)]
 
-        # Cap to 5 parallel-friendly tasks and wire logical QA/review/git dependencies
+        # Keep up to 6 tasks, prioritizing implementation + QA + GitManager so QA/Git are never truncated
+        capped_roles = selected_roles[:6]
+        if has_qa and all(r != "qa_engineer" for r, _ in capped_roles):
+            capped_roles[-1] = ("qa_engineer", TaskComplexity.MEDIUM)
+        if has_git and all(r != "git_manager" for r, _ in capped_roles):
+            capped_roles.append(("git_manager", TaskComplexity.LOW))
+
         tasks: list[PlannedTaskItem] = []
         impl_indices: list[int] = []
         qa_indices: list[int] = []
         snippet = instruction.strip()[:120]
 
-        for idx, (role_id, comp) in enumerate(selected_roles[:5]):
+        for idx, (role_id, comp) in enumerate(capped_roles):
             agent = self._agents.get_agent(role_id)
             role_name = agent.name if agent else role_id
             deps: list[int] = []
             if role_id in ("qa_engineer", "code_reviewer", "security_reviewer"):
                 deps = list(impl_indices)
-                if role_id == "qa_engineer":
-                    qa_indices.append(idx)
+                qa_indices.append(idx)
             elif role_id == "git_manager":
                 deps = list(qa_indices) if qa_indices else list(impl_indices)
             else:
@@ -373,6 +501,12 @@ class ChiefCoordinator:
 
     async def finalize_conversation_execution(self, conversation_id: str) -> CommandMessageRecord | None:
         """Aggregate outputs, QA outcomes, and verified GitHub status into one final summary."""
+        async with self._finalize_lock:
+            return await self._finalize_conversation_execution_locked(conversation_id)
+
+    async def _finalize_conversation_execution_locked(
+        self, conversation_id: str
+    ) -> CommandMessageRecord | None:
         conv = await self._store.get_conversation(conversation_id)
         if conv is None:
             return None
@@ -425,6 +559,20 @@ class ChiefCoordinator:
         else:
             lines.append("\nQA Verification: No QA tasks executed.")
 
+        review_tasks = [
+            t
+            for t in tasks
+            if t.assigned_agent_id in ("code_reviewer", "security_reviewer")
+            and t.review_status is not None
+        ]
+        if review_tasks:
+            lines.append("\nCode Review:")
+            for rt in review_tasks:
+                findings_n = len((rt.review_report or {}).get("findings") or [])
+                lines.append(
+                    f"- [{rt.id}] {rt.title} ({rt.assigned_agent_id}): {rt.review_status} ({findings_n} finding(s))"
+                )
+
         if failed:
             lines.append("\nFailed / Blocked Tasks:")
             for ft in failed:
@@ -440,16 +588,28 @@ class ChiefCoordinator:
         pub_data = pub_entry.value if (pub_entry and isinstance(pub_entry.value, dict)) else {}
         repo_created = bool(pub_data.get("repository_created")) and bool(pub_data.get("html_url"))
         pushed = bool(pub_data.get("pushed"))
-        repo_url = pub_data.get("html_url") if repo_created else None
+        pr_url = pub_data.get("pr_url")
+        repo_url = pub_data.get("html_url") or pub_data.get("remote_url")
+        github_involved = bool(
+            pub_entry is not None
+            or repo_created
+            or pushed
+            or pr_url
+            or any(t.assigned_agent_id == "git_manager" for t in tasks)
+        )
 
-        lines.append("\nGitHub Publication:")
-        if repo_created and pushed and repo_url:
-            branch = pub_data.get("branch_name") or pub_data.get("default_branch") or "main"
-            lines.append(f"- Published: {repo_url} (branch `{branch}`)")
-        elif repo_created and repo_url:
-            lines.append(f"- Repository created ({repo_url}), but branch push not completed/verified.")
-        else:
-            lines.append("- Not published (repository creation and/or git push did not complete).")
+        if github_involved:
+            lines.append("\nGitHub Publication:")
+            if pr_url:
+                branch = pub_data.get("branch_name") or pub_data.get("default_branch") or "feature"
+                lines.append(f"- Pull Request created: {pr_url} (branch `{branch}`)")
+            elif pushed and repo_url:
+                branch = pub_data.get("branch_name") or pub_data.get("default_branch") or "main"
+                lines.append(f"- Published: {repo_url} (branch `{branch}`)")
+            elif repo_created and repo_url:
+                lines.append(f"- Repository created ({repo_url}), but branch push not completed/verified.")
+            else:
+                lines.append("- Not published (repository creation and/or git push did not complete).")
 
         summary_msg = await self._store.append_message(
             conversation_id=conversation_id,
@@ -463,8 +623,9 @@ class ChiefCoordinator:
                 "final_summary": True,
                 "completed_count": len(completed),
                 "failed_count": len(failed),
-                "published": bool(repo_created and pushed and repo_url),
-                "repository_url": repo_url if (repo_created and pushed) else None,
+                "published": bool(pushed and (repo_url or pr_url)),
+                "repository_url": repo_url if pushed else None,
+                "pr_url": pr_url,
             },
         )
         self._scheduler._notify_subscribers(

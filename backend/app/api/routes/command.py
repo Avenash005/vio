@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from app.api.dependencies import (
+    get_app_settings,
     get_command_store,
     get_coordinator,
     get_task_scheduler,
 )
+from app.core.config import AppSettings
 from app.orchestrator.coordinator import ChiefCoordinator, CommandTurnResponse
 from app.orchestrator.permissions import PermissionDeniedError
 from app.orchestrator.scheduler import TaskScheduler
@@ -26,8 +30,8 @@ router = APIRouter(prefix="/command", tags=["command"])
 
 class ProjectCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    description: str = ""
-    repo_path: str = "."
+    description: str = Field(default="", max_length=4000)
+    repo_path: str = Field(default="", max_length=500)
 
 
 class ProjectListResponse(BaseModel):
@@ -53,8 +57,8 @@ class ConversationDetailResponse(BaseModel):
 
 
 class SendCommandMessageRequest(BaseModel):
-    content: str = Field(min_length=1)
-    target_agent_id: str = Field(default="coordinator", min_length=1)
+    content: str = Field(min_length=1, max_length=32000)
+    target_agent_id: str = Field(default="coordinator", min_length=1, max_length=80)
     create_tasks: bool = True
 
 
@@ -75,11 +79,30 @@ async def list_projects(
 async def create_project(
     request: ProjectCreateRequest,
     store: CommandSpaceStore = Depends(get_command_store),
+    settings: AppSettings = Depends(get_app_settings),
 ) -> ProjectRecord:
+    raw_repo = request.repo_path.strip()
+    if raw_repo:
+        if ".." in Path(raw_repo).parts or (
+            len(raw_repo) >= 2 and raw_repo[1] == ":" and not Path(raw_repo).is_absolute()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="repo_path cannot contain '..' or drive-relative prefixes",
+            )
+    if raw_repo and Path(raw_repo).is_absolute():
+        resolved = Path(raw_repo).resolve()
+        root = settings.project_root.resolve()
+        ws = settings.workspace_dir.resolve()
+        if not (resolved.is_relative_to(root) or resolved.is_relative_to(ws)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="repo_path must remain inside permitted workspace or repository root",
+            )
     return await store.create_project(
         name=request.name.strip(),
         description=request.description.strip(),
-        repo_path=request.repo_path.strip() or ".",
+        repo_path=raw_repo,
     )
 
 
@@ -158,10 +181,16 @@ async def send_command_message(
     request: SendCommandMessageRequest,
     coordinator: ChiefCoordinator = Depends(get_coordinator),
 ) -> CommandTurnResponse:
+    cleaned = request.content.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Message content cannot be empty",
+        )
     try:
         return await coordinator.handle_user_message(
             conversation_id=conversation_id,
-            content=request.content.strip(),
+            content=cleaned,
             target_agent_id=request.target_agent_id,
             create_tasks=request.create_tasks,
         )

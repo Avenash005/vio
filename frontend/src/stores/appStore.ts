@@ -6,6 +6,10 @@ export interface AppStoreState {
   sidebarOpen: boolean;
   apiBaseUrl: string;
   demoMode: boolean;
+  authInitialized: boolean;
+  authRequired: boolean;
+  authenticated: boolean;
+  csrfToken: string | null;
   sseState: SSEConnectionState;
   lastSseEventAt: string | null;
   selectedAgentFilter: string | null;
@@ -17,6 +21,8 @@ export interface AppStoreState {
   toggleSidebar: () => void;
   setApiBaseUrl: (url: string) => void;
   setDemoMode: (enabled: boolean) => void;
+  setAuthState: (state: { authRequired: boolean; authenticated: boolean; csrfToken?: string | null }) => void;
+  clearAuth: () => void;
   setSseState: (state: SSEConnectionState) => void;
   recordSseEvent: (timestamp?: string) => void;
   setSelectedAgentFilter: (agentId: string | null) => void;
@@ -32,6 +38,10 @@ export const useAppStore = create<AppStoreState>((set) => ({
   sidebarOpen: false,
   apiBaseUrl: defaultApiBase,
   demoMode: false,
+  authInitialized: false,
+  authRequired: false,
+  authenticated: false,
+  csrfToken: null,
   sseState: "connecting",
   lastSseEventAt: null,
   selectedAgentFilter: null,
@@ -43,6 +53,13 @@ export const useAppStore = create<AppStoreState>((set) => ({
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setApiBaseUrl: (url) => set({ apiBaseUrl: url.trim().replace(/\/+$/, "") }),
   setDemoMode: (enabled) => set({ demoMode: enabled }),
+  setAuthState: (state) => set({
+    authInitialized: true,
+    authRequired: state.authRequired,
+    authenticated: state.authenticated,
+    csrfToken: state.csrfToken ?? null,
+  }),
+  clearAuth: () => set({ authenticated: false, csrfToken: null }),
   setSseState: (sseState) => set({ sseState }),
   recordSseEvent: (timestamp) =>
     set({ lastSseEventAt: timestamp ?? new Date().toISOString() }),
