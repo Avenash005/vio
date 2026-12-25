@@ -1,6 +1,6 @@
-# Violet Orchestrator (VIO)
+# Vio Orchestrator (VIO)
 
-Violet Orchestrator is a single-operator AI engineering platform that coordinates configured local and cloud language models with specialized agents. It supports planning and execution of engineering tasks, controlled tool use, QA and code review, isolated repository worktrees, and approval-gated GitHub operations.
+Vio Orchestrator is a single-operator AI engineering platform that coordinates configured local and cloud language models with specialized agents. It supports planning and execution of engineering tasks, controlled tool use, QA and code review, isolated repository worktrees, and approval-gated GitHub operations.
 
 **Organization:** Violet Star  
 **Release line:** `0.7.1` (pre-1.0)
