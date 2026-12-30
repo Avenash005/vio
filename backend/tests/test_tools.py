@@ -144,7 +144,7 @@ async def test_filesystem_tools_restrictions_scope_and_approval(
         ToolExecuteRequest(agent_id="chief_architect", arguments={"path": "README.md", "max_lines": 5}),
     )
     assert read_res.success is True
-    assert "Violet Orchestrator" in read_res.output["content"]
+    assert "Vio Orchestrator" in read_res.output["content"]
 
     # Traversal and .env access blocked
     with pytest.raises(ToolValidationError):
