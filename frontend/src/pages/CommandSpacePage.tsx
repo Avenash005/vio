@@ -241,7 +241,7 @@ export function CommandSpacePage() {
 
       {anyError && <ErrorBanner message={anyError.message} />}
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <div className="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-12">
         {/* Left Sidebar: Projects & Conversations */}
         <aside className="space-y-4 rounded-xl border border-charcoal-700 bg-charcoal-900/90 p-4 xl:col-span-3">
           <div>
@@ -356,7 +356,7 @@ export function CommandSpacePage() {
         </aside>
 
         {/* Main Panel: Shared AI Conversation + Task Details + Composer */}
-        <section className="flex min-h-[620px] flex-col rounded-xl border border-charcoal-700 bg-charcoal-900/90 xl:col-span-6">
+        <section className="flex h-[min(760px,calc(100dvh-180px))] min-h-[420px] min-w-0 flex-col overflow-hidden rounded-xl border border-charcoal-700 bg-charcoal-900/90 xl:col-span-6">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-700 px-4 py-3">
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
@@ -506,7 +506,7 @@ export function CommandSpacePage() {
           )}
 
           {/* Shared Conversation Timeline */}
-          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto overscroll-contain p-4" role="log" aria-label="Conversation messages">
             {detailQuery.isLoading ? (
               <LoadingPanel label="Loading conversation history..." />
             ) : messages.length > 0 ? (
@@ -515,7 +515,7 @@ export function CommandSpacePage() {
                 return (
                   <div
                     key={msg.id}
-                    className={`rounded-xl border p-3.5 text-xs ${
+                    className={`min-w-0 rounded-xl border p-3.5 text-xs ${
                       isUser
                         ? "ml-6 border-violetstar-500/40 bg-violetstar-600/15"
                         : msg.sender_type === "coordinator"
@@ -546,7 +546,7 @@ export function CommandSpacePage() {
                         {formatRelativeTime(msg.created_at_utc)}
                       </span>
                     </div>
-                    <p className="whitespace-pre-wrap leading-relaxed text-slate-200">
+                    <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed text-slate-200">
                       {msg.content}
                     </p>
                   </div>
@@ -563,7 +563,7 @@ export function CommandSpacePage() {
           {/* Bottom Message Composer */}
           <form
             onSubmit={handleSend}
-            className="border-t border-charcoal-700 bg-charcoal-950/60 p-3"
+            className="shrink-0 border-t border-charcoal-700 bg-charcoal-950/60 p-3"
           >
             <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
               <label className="text-slate-400" htmlFor="command-target-select">
@@ -589,7 +589,7 @@ export function CommandSpacePage() {
                 value={composerText}
                 onChange={(e) => setComposerText(e.target.value)}
                 placeholder="Instruct Chief AI Coordinator or a specific agent..."
-                className="flex-1 rounded-lg border border-charcoal-700 bg-charcoal-900 px-3 py-2 text-sm text-slate-100 focus:border-violetstar-500 focus:outline-none"
+                className="min-w-0 flex-1 resize-none rounded-lg border border-charcoal-700 bg-charcoal-900 px-3 py-2 text-sm text-slate-100 focus:border-violetstar-500 focus:outline-none"
               />
               <Button
                 type="submit"
